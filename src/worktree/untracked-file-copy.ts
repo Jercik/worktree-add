@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import { git } from "../git/git.js";
+import { gitBytes } from "../git/git.js";
 import type { StatusLogger } from "../output/create-status-logger.js";
 import { fallbackStatusLogger } from "../output/create-status-logger.js";
 import { copyLocalEntry } from "./copy-local-entry.js";
@@ -47,6 +47,30 @@ function createNestedRepositoryFinder(
   };
 }
 
+interface LocalPath {
+  readonly path: string;
+  readonly decoded: boolean;
+}
+
+function listLocalPaths(repoRoot: string, ignoreOptions: string[]): LocalPath[] {
+  const output = gitBytes(
+    ["ls-files", "--others", ...ignoreOptions, "--exclude-standard", "--full-name", "-z"],
+    { cwd: repoRoot },
+  );
+  if (output.length > 0 && output.at(-1) !== 0) {
+    throw new Error("Cannot copy local files: git ls-files returned an unterminated path list.");
+  }
+  const entries: LocalPath[] = [];
+  for (let start = 0; start < output.length;) {
+    const end = output.indexOf(0, start);
+    const bytes = output.subarray(start, end);
+    const decodedPath = bytes.toString("utf8");
+    entries.push({ path: decodedPath, decoded: Buffer.from(decodedPath).equals(bytes) });
+    start = end + 1;
+  }
+  return entries;
+}
+
 export async function copyUntrackedFiles(
   repoRoot: string,
   destinationDirectory: string,
@@ -58,33 +82,14 @@ export async function copyUntrackedFiles(
   const findNestedRepository = createNestedRepositoryFinder(repoRoot);
   const skippedNestedRepositories = new Set<string>();
   const untrackedEntries = new Set<string>();
-  // Combine untracked-not-ignored (`--others`) and untracked-ignored (`--others --ignored`) entries.
-  // These sets should be disjoint, but we dedupe defensively.
-  const untrackedPaths = [
-    ...git(
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "--full-name",
-      "-z", // null-separated output for safe parsing
-      { cwd: repoRoot },
-    )
-      .split("\0")
-      .filter(Boolean),
-    ...git(
-      "ls-files",
-      "--others",
-      "--ignored",
-      "--exclude-standard",
-      "--full-name",
-      "-z", // null-separated output for safe parsing
-      { cwd: repoRoot },
-    )
-      .split("\0")
-      .filter(Boolean),
-  ];
-  for (const entry of untrackedPaths) {
-    untrackedEntries.add(entry);
+  const undecodablePaths = new Set<string>();
+  for (const ignoreOptions of [[], ["--ignored"]]) {
+    for (const entry of listLocalPaths(repoRoot, ignoreOptions)) {
+      untrackedEntries.add(entry.path);
+      if (!entry.decoded) {
+        undecodablePaths.add(entry.path);
+      }
+    }
   }
 
   for (const relativePath of untrackedEntries) {
@@ -103,6 +108,11 @@ export async function copyUntrackedFiles(
         logger.warn(`Skipping ${nestedRepository} (nested git repository).`);
       }
       continue;
+    }
+    if (undecodablePaths.has(relativePath)) {
+      throw new Error(
+        `Cannot copy ${relativePath}: its name is not valid UTF-8. Rename it, or re-run with --no-copy.`,
+      );
     }
     const sourcePath = resolvedSourcePath;
     const destinationPath = path.join(destinationDirectory, relativePath);

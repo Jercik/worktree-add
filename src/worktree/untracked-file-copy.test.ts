@@ -54,6 +54,23 @@ function createRecordingLogger(): { logger: StatusLogger; details: string[]; war
   return { logger, details, warnings };
 }
 
+async function writeFileNamedFF(directory: string): Promise<boolean> {
+  const filePath = Buffer.concat([
+    Buffer.from(`${directory}/`),
+    Buffer.from([0xff]),
+    Buffer.from(".txt"),
+  ]);
+  try {
+    await fs.writeFile(filePath, "local");
+    return true;
+  } catch (error: unknown) {
+    if (error instanceof Error && "code" in error && error.code === "EILSEQ") {
+      return false;
+    }
+    throw error;
+  }
+}
+
 afterEach(async () => {
   await Promise.all(
     temporaryDirectories.splice(0).map((directory) =>
@@ -66,6 +83,52 @@ afterEach(async () => {
 });
 
 describe("copyUntrackedFiles", () => {
+  it("preserves leading whitespace in ignored and untracked filenames", async () => {
+    const repoRoot = await createRepository();
+    const destination = await createTemporaryDirectory();
+    await fs.writeFile(path.join(repoRoot, ".gitignore"), "*ignored.txt\n");
+    await fs.writeFile(path.join(repoRoot, " ignored.txt"), "ignored");
+    await fs.writeFile(path.join(repoRoot, " untracked.txt"), "untracked");
+
+    await copyUntrackedFiles(repoRoot, destination);
+
+    await expect(fs.readFile(path.join(destination, " ignored.txt"), "utf8")).resolves.toBe(
+      "ignored",
+    );
+    await expect(fs.readFile(path.join(destination, " untracked.txt"), "utf8")).resolves.toBe(
+      "untracked",
+    );
+  });
+
+  it("skips generated output whose name is not valid UTF-8", async ({ skip }) => {
+    const repoRoot = await createRepository();
+    const destination = await createTemporaryDirectory();
+    await fs.writeFile(path.join(repoRoot, ".gitignore"), "node_modules/\n");
+    await fs.mkdir(path.join(repoRoot, "node_modules"));
+    skip(
+      !(await writeFileNamedFF(path.join(repoRoot, "node_modules"))),
+      "File system rejects names that are not valid UTF-8",
+    );
+    await fs.writeFile(path.join(repoRoot, "notes.txt"), "notes");
+
+    await copyUntrackedFiles(repoRoot, destination);
+
+    await expect(fs.readFile(path.join(destination, "notes.txt"), "utf8")).resolves.toBe("notes");
+    await expect(fs.lstat(path.join(destination, "node_modules"))).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("names a local file it cannot copy because its name is not valid UTF-8", async ({ skip }) => {
+    const repoRoot = await createRepository();
+    const destination = await createTemporaryDirectory();
+    skip(!(await writeFileNamedFF(repoRoot)), "File system rejects names that are not valid UTF-8");
+
+    await expect(copyUntrackedFiles(repoRoot, destination)).rejects.toThrow(
+      "Cannot copy \uFFFD.txt: its name is not valid UTF-8. Rename it, or re-run with --no-copy.",
+    );
+  });
+
   it("copies local configuration while skipping generated output at any depth", async () => {
     const repoRoot = await createRepository();
     const destinationDirectory = await createTemporaryDirectory();
