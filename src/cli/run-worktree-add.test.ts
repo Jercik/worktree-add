@@ -380,6 +380,32 @@ describe("runWorktreeAdd when the local branch moves before the fast-forward", (
   });
 });
 
+describe("runWorktreeAdd for a local branch whose name starts with origin/", () => {
+  it("fast-forwards that branch from origin's branch of the same name", async () => {
+    const { sandbox, repoRoot } = await createRepository({ withCommit: true });
+    git("branch", "origin/feature", { cwd: repoRoot });
+    for (const [branch, message] of [
+      ["origin/feature", "ahead"],
+      ["feature", "unrelated"],
+    ] as const) {
+      const tip = git("commit-tree", "-p", "main", "-m", message, "main^{tree}", { cwd: repoRoot });
+      git("push", "--quiet", "origin", `${tip}:refs/heads/${branch}`, { cwd: repoRoot });
+    }
+    vi.mocked(setupProject).mockResolvedValueOnce();
+    const worktreeDirectory = path.join(sandbox, "app-origin-feature");
+
+    await runWorktreeAdd("refs/heads/origin/feature", {});
+
+    expect(git("symbolic-ref", "HEAD", { cwd: worktreeDirectory })).toBe(
+      "refs/heads/origin/feature",
+    );
+    expect(git("log", "-1", "--format=%s", { cwd: worktreeDirectory })).toBe("ahead");
+    expect(git("for-each-ref", "--format=%(refname)", "refs/heads", { cwd: repoRoot })).toBe(
+      "refs/heads/main\nrefs/heads/origin/feature",
+    );
+  });
+});
+
 describe("runWorktreeAdd in a repository with no commits yet", () => {
   // Which of the two outcomes applies depends on the installed git.
   const oldGitVersion = findGitLackingUnbornHeadSupport();

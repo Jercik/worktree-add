@@ -6,7 +6,7 @@ import type { StatusLogger } from "../output/create-status-logger.js";
 vi.mock("../git/git.js");
 
 const gitModule = await import("../git/git.js");
-const { fetchOriginBranch, localBranchExists, normalizeBranchName, remoteBranchExists } = gitModule;
+const { fetchOriginBranch, localBranchExists, remoteBranchExists } = gitModule;
 
 const createLogger = (): StatusLogger => ({
   step: vi.fn<StatusLogger["step"]>(),
@@ -18,7 +18,6 @@ const createLogger = (): StatusLogger => ({
 describe("resolveBranchSource", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(normalizeBranchName).mockImplementation((name: string): string => name);
   });
 
   it("explains dry-run divergence limitation when local and remote branch both exist", () => {

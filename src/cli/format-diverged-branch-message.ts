@@ -1,3 +1,5 @@
+import { branchArgumentFor } from "../git/git.js";
+
 interface FormatDivergedBranchMessageOptions {
   readonly branch: string;
   readonly ahead: number;
@@ -28,6 +30,6 @@ export function formatDivergedBranchMessage({
     `  git branch -m -- ${branchForShell} ${archivedBranchForShell}\n` +
     "  # or delete the stale local branch instead:\n" +
     `  # git branch -D -- ${branchForShell}\n` +
-    `  worktree-add -- ${branchForShell}`
+    `  worktree-add -- ${quoteForShell(branchArgumentFor(branch))}`
   );
 }

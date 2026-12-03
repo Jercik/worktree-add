@@ -28,6 +28,15 @@ To work on the remote branch, run:
     );
   });
 
+  it("retries a branch whose name starts with origin/ by its full ref", () => {
+    const lines = formatDivergedBranchMessage({
+      branch: "origin/feature",
+      ahead: 1,
+      behind: 1,
+    }).split("\n");
+    expect(lines.at(-1)).toBe("  worktree-add -- 'refs/heads/origin/feature'");
+  });
+
   it("quotes apostrophes in shell command arguments", () => {
     expect(
       formatDivergedBranchMessage({

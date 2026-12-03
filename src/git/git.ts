@@ -65,18 +65,18 @@ export function gitNulRecords(gitArguments: string[], options: GitOptions): Buff
 }
 
 export function normalizeBranchName(name: string): string {
-  const trimmed = name.trim();
-  return trimmed
-    .replace(/^refs\/heads\//u, "")
-    .replace(/^refs\/remotes\/origin\//u, "")
-    .replace(/^remotes\/origin\//u, "")
-    .replace(/^origin\//u, "");
+  return name
+    .trim()
+    .replace(/^(?:refs\/heads\/|refs\/remotes\/origin\/|remotes\/origin\/|origin\/)/u, "");
+}
+
+export function branchArgumentFor(branch: string): string {
+  return normalizeBranchName(branch) === branch ? branch : `refs/heads/${branch}`;
 }
 
 export function localBranchExists(branch: string): boolean {
   try {
-    const normalized = normalizeBranchName(branch);
-    git("show-ref", "--verify", "--quiet", `refs/heads/${normalized}`);
+    git("show-ref", "--verify", "--quiet", `refs/heads/${branch}`);
     return true;
   } catch {
     return false;
@@ -90,10 +90,9 @@ export function remoteBranchExists(branch: string): boolean {
 
 /** The commit origin's branch points at right now, or undefined when origin has no such branch. */
 export function getRemoteBranchCommit(branch: string): string | undefined {
-  const normalized = normalizeBranchName(branch);
   // Use a fully-qualified ref to avoid option-parsing ambiguity for branch
   // names starting with '-'.
-  const output = git("ls-remote", "--heads", "origin", `refs/heads/${normalized}`);
+  const output = git("ls-remote", "--heads", "origin", `refs/heads/${branch}`);
   const commit = output.split(/\s+/u)[0];
   return commit === undefined || commit === "" ? undefined : commit;
 }
@@ -118,8 +117,7 @@ export function isAncestor(ancestor: string, descendant: string): boolean {
 
 // Fetch only refreshes the remote-tracking ref; local branch heads stay untouched.
 export function fetchOriginBranch(branch: string): void {
-  const normalized = normalizeBranchName(branch);
-  const refspec = `+refs/heads/${normalized}:refs/remotes/origin/${normalized}`;
+  const refspec = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
   git("fetch", "origin", "--", refspec);
 }
 
@@ -137,8 +135,7 @@ export function readBranchConfig(branchName: string): BranchConfig {
 
 export function getLocalBranchHead(branch: string): string | undefined {
   try {
-    const normalized = normalizeBranchName(branch);
-    return git("rev-parse", `refs/heads/${normalized}`);
+    return git("rev-parse", `refs/heads/${branch}`);
   } catch {
     return undefined;
   }
@@ -146,8 +143,7 @@ export function getLocalBranchHead(branch: string): string | undefined {
 
 export function getRemoteBranchHead(branch: string): string | undefined {
   try {
-    const normalized = normalizeBranchName(branch);
-    return git("rev-parse", `refs/remotes/origin/${normalized}`);
+    return git("rev-parse", `refs/remotes/origin/${branch}`);
   } catch {
     return undefined;
   }

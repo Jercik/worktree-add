@@ -8,7 +8,7 @@ Create a Git worktree next to your current repo for a branch, copy useful local 
 
 Running `worktree-add <branch>` from inside a repo:
 
-1. Normalizes `<branch>` (supports `origin/foo`, `refs/heads/foo`, etc.).
+1. Normalizes `<branch>` by removing one prefix: `origin/foo`, `remotes/origin/foo`, `refs/remotes/origin/foo` and `refs/heads/foo` all name `foo`, and `refs/heads/origin/foo` names the local branch `origin/foo`.
 2. Refuses if that branch is already checked out in any worktree.
 3. Picks a destination next to your current repo: `../<repo>-<safe-branch>`.
    - If the current checkout is a submodule inside a parent repo, it places the new worktree outside the parent repo so it does not show up as an untracked directory there.
@@ -141,14 +141,15 @@ Destination directory (assuming repo named `my-app`):
 ## Choose a local branch
 
 To create a worktree for the local branch with the newest tip commit, skip
-branches that are already checked out:
+branches that are already checked out. The full `refs/heads/` name keeps a
+local branch such as `origin/example` from being read as `origin`'s `example`:
 
 ```bash
-branch=$(git for-each-ref --sort=-committerdate \
-  --format='%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2)%(end)' refs/heads \
+ref=$(git for-each-ref --sort=-committerdate \
+  --format='%(if)%(worktreepath)%(then)%(else)%(refname)%(end)' refs/heads \
   | awk 'NF && !seen { print; seen = 1 }')
-if [ -n "$branch" ]; then
-  worktree-add "$branch"
+if [ -n "$ref" ]; then
+  worktree-add "$ref"
 fi
 ```
 

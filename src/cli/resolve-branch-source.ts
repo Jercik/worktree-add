@@ -10,7 +10,6 @@ import {
   getLocalBranchHead,
   getRemoteBranchHead,
   localBranchExists,
-  normalizeBranchName,
   remoteBranchExists,
 } from "../git/git.js";
 import {
@@ -31,12 +30,11 @@ export function resolveBranchSource(
   branch: string,
   options: ResolveBranchSourceOptions,
 ): BranchSource {
-  const normalized = normalizeBranchName(branch);
-  if (localBranchExists(normalized)) {
-    const fastForward = fetchAndCompareWithOrigin(normalized, options);
-    return { kind: "local", branch: normalized, fastForward };
+  if (localBranchExists(branch)) {
+    const fastForward = fetchAndCompareWithOrigin(branch, options);
+    return { kind: "local", branch, fastForward };
   }
-  return resolveNewBranchSource(normalized, options);
+  return resolveNewBranchSource(branch, options);
 }
 
 function fetchAndCompareWithOrigin(
