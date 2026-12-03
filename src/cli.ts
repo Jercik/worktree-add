@@ -43,7 +43,6 @@ Examples:
   $ worktree-add feature/api --app code
   $ worktree-add feature/new-branch --open
   $ WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open
-  $ git branch --format="%(refname:short)" | head -n1 | xargs worktree-add
 
 App notes:
   - App names are executed on your machine; only use values you trust.

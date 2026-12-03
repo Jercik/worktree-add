@@ -138,20 +138,22 @@ Destination directory (assuming repo named `my-app`):
 /my/path/my-app-feature-login-form  # new worktree for branch "feature/login-form"
 ```
 
-## Pipeline examples
+## Choose a local branch
+
+To create a worktree for the local branch with the newest tip commit, skip
+branches that are already checked out:
 
 ```bash
-# create a worktree for the newest local branch
-git for-each-ref --sort=-committerdate --format="%(refname:short)" refs/heads \
-  | head -n1 \
-  | xargs worktree-add
-
-# create a worktree for the first feature branch
-git branch --format="%(refname:short)" \
-  | grep '^feature/' \
-  | head -n1 \
-  | xargs worktree-add
+branch=$(git for-each-ref --sort=-committerdate \
+  --format='%(if)%(worktreepath)%(then)%(else)%(refname:lstrip=2)%(end)' refs/heads \
+  | awk 'NF && !seen { print; seen = 1 }')
+if [ -n "$branch" ]; then
+  worktree-add "$branch"
+fi
 ```
+
+For the first available feature branch by name, use `--sort=refname` and
+`refs/heads/feature/` instead.
 
 ## App control
 
