@@ -1,4 +1,5 @@
-import { git, gitBytes } from "./git.js";
+import { isUtf8 } from "node:buffer";
+import { git, gitNulRecords } from "./git.js";
 
 export interface TrackedCloneEntry {
   readonly path: string;
@@ -40,12 +41,10 @@ function unambiguousTree(entries: string[]): boolean {
   return true;
 }
 
-function records(output: Buffer): string[] | undefined {
-  const decoded = output.toString("utf8");
-  if (!Buffer.from(decoded).equals(output) || (decoded !== "" && !decoded.endsWith("\0"))) {
-    return undefined;
-  }
-  return decoded === "" ? [] : decoded.slice(0, -1).split("\0");
+function decodeRecords(fields: Buffer[]): string[] | undefined {
+  return fields.every((field) => isUtf8(field))
+    ? fields.map((field) => field.toString("utf8"))
+    : undefined;
 }
 
 export function trackedCloneEntries(
@@ -65,9 +64,13 @@ export function trackedCloneEntries(
     return [];
   }
 
-  const sourceRecords = records(gitBytes(["ls-files", "--stage", "-z"], { cwd: sourceRoot }));
-  const targetRecords = records(
-    gitBytes(["ls-tree", "-r", "-t", "-z", "--full-tree", targetCommit], { cwd: destinationRoot }),
+  const sourceRecords = decodeRecords(
+    gitNulRecords(["ls-files", "--stage", "-z"], { cwd: sourceRoot }),
+  );
+  const targetRecords = decodeRecords(
+    gitNulRecords(["ls-tree", "-r", "-t", "-z", "--full-tree", targetCommit], {
+      cwd: destinationRoot,
+    }),
   );
   if (!sourceRecords || !targetRecords || !unambiguousTree(targetRecords)) {
     return [];
@@ -101,8 +104,8 @@ export function trackedCloneEntries(
   }
 
   const input = candidates.map((entry) => `${entry.path}\0`).join("");
-  const values = records(
-    gitBytes(["check-attr", `--source=${targetCommit}`, "-z", "--stdin", "--all"], {
+  const values = decodeRecords(
+    gitNulRecords(["check-attr", `--source=${targetCommit}`, "-z", "--stdin", "--all"], {
       cwd: destinationRoot,
       input,
     }),

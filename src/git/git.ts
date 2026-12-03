@@ -35,7 +35,7 @@ export function git(...arguments_: [...string[], GitOptions] | string[]): string
   return gitBytes(gitArguments, options).toString("utf8").trim();
 }
 
-export function gitBytes(gitArguments: string[], options: GitOptions): Buffer {
+function gitBytes(gitArguments: string[], options: GitOptions): Buffer {
   const result = runGitRaw(gitArguments, options);
   if (result.error) {
     throw result.error;
@@ -46,6 +46,22 @@ export function gitBytes(gitArguments: string[], options: GitOptions): Buffer {
     );
   }
   return result.stdout;
+}
+
+export function gitNulRecords(gitArguments: string[], options: GitOptions): Buffer[] {
+  const output = gitBytes(gitArguments, options);
+  if (output.length > 0 && output.at(-1) !== 0) {
+    throw new Error(
+      `git ${gitArguments[0] ?? "command"} returned -z output whose last record is not NUL-terminated.`,
+    );
+  }
+  const records: Buffer[] = [];
+  for (let start = 0; start < output.length;) {
+    const end = output.indexOf(0, start);
+    records.push(output.subarray(start, end));
+    start = end + 1;
+  }
+  return records;
 }
 
 export function normalizeBranchName(name: string): string {
