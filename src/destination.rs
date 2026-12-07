@@ -106,10 +106,7 @@ pub(super) fn clear(
     log.success("Directory moved to trash successfully");
     if registered {
         log.detail(format!("Pruning stale worktree registration for '{name}'."));
-        let output = git::command(&plan.root)
-            .args(["worktree", "prune"])
-            .output()?;
-        git::check_output(output, "worktree prune")
+        git::output_without_cancellation(git::command(&plan.root).args(["worktree", "prune"]))
             .with_context(|| format!("Failed to prune stale worktree registration for '{name}'. Run 'git worktree prune' and retry."))?;
     }
     Ok(true)

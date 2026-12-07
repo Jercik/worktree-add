@@ -15,8 +15,8 @@ use sha2::Sha256;
 use tempfile::TempDir;
 use unicode_normalization::UnicodeNormalization;
 
-use super::{can_seed_checkout, nul_fields};
-use crate::git::bytes as git_bytes;
+use super::nul_fields;
+use crate::git::{command, output_without_cancellation};
 
 struct Entry {
     path: String,
@@ -51,9 +51,11 @@ fn alias_key(path: &str) -> Result<String> {
 }
 
 fn config(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git_bytes(root, args)?)?
-        .trim_end()
-        .to_owned())
+    Ok(
+        String::from_utf8(output_without_cancellation(command(root).args(args))?)?
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 fn git_input(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
@@ -61,8 +63,7 @@ fn git_input(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     let mut buffer = tempfile::tempfile()?;
     buffer.write_all(input)?;
     buffer.rewind()?;
-    let output = crate::process::output(crate::git::command(root).args(args).stdin(buffer))?;
-    crate::git::check_output(output, &args.join(" "))
+    crate::git::interruptible_output(command(root).args(args).stdin(buffer))
 }
 
 fn preserves_bytes(attribute: &[u8], value: &[u8]) -> bool {
@@ -79,7 +80,8 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
     let commit = config(destination, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&commit)
         || !can_seed_checkout(destination)
-        || !git_bytes(destination, &["replace", "--list"])?.is_empty()
+        || !output_without_cancellation(command(destination).args(["replace", "--list"]))?
+            .is_empty()
     {
         return Ok(vec![]);
     }
@@ -105,7 +107,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
         return Ok(vec![]);
     }
 
-    let index = git_bytes(source, &["ls-files", "--stage", "-z"])?;
+    let index = output_without_cancellation(command(source).args(["ls-files", "--stage", "-z"]))?;
     let mut indexed = HashSet::new();
     for field in nul_fields(&index)? {
         let (header, path) = str::from_utf8(field)?
@@ -117,10 +119,14 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
             indexed.insert(path);
         }
     }
-    let tree = git_bytes(
-        destination,
-        &["ls-tree", "-r", "-t", "-z", "--full-tree", &commit],
-    )?;
+    let tree = output_without_cancellation(command(destination).args([
+        "ls-tree",
+        "-r",
+        "-t",
+        "-z",
+        "--full-tree",
+        &commit,
+    ]))?;
     let mut names = HashSet::new();
     let mut entries = Vec::new();
     let mut input = Vec::new();
@@ -344,7 +350,7 @@ fn remove_scratch(directory: TempDir) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn seed(source: &Path, destination: &Path) -> Result<usize> {
+pub(crate) fn seed(source: &Path, destination: &Path) -> Result<usize> {
     let entries = candidates(source, destination).unwrap_or_default();
     if entries.is_empty() {
         return Ok(0);
@@ -360,7 +366,9 @@ pub(super) fn seed(source: &Path, destination: &Path) -> Result<usize> {
     {
         return Ok(0);
     }
-    let Ok(admin) = git_bytes(destination, &["rev-parse", "--absolute-git-dir"]) else {
+    let Ok(admin) =
+        output_without_cancellation(command(destination).args(["rev-parse", "--absolute-git-dir"]))
+    else {
         return Ok(0);
     };
     let path = Path::new(std::ffi::OsStr::from_bytes(
@@ -387,6 +395,22 @@ pub(super) fn seed(source: &Path, destination: &Path) -> Result<usize> {
         &[&index[..], &["-z", "--index-info"]].concat(),
         &input,
     )?;
-    git_bytes(destination, &[&index[..], &["-q", "--refresh"]].concat())?;
+    output_without_cancellation(
+        command(destination).args([&index[..], &["-q", "--refresh"]].concat()),
+    )?;
     Ok(published.len())
+}
+
+pub(crate) fn can_seed_checkout(root: &Path) -> bool {
+    std::env::var_os("GIT_INDEX_FILE").is_none()
+        && [
+            "post-checkout",
+            "post-index-change",
+            "reference-transaction",
+        ]
+        .iter()
+        .all(|hook| {
+            crate::process::output(command(root).args(["hook", "list", hook]))
+                .is_ok_and(|output| output.status.code() == Some(1))
+        })
 }

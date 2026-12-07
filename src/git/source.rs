@@ -161,15 +161,14 @@ fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
     if local.as_deref() == Some(&remote) {
         return Ok(());
     }
-    let known = if commit(root, &remote)?.is_some() {
-        true
-    } else if local.is_some() && !log.dry_run {
+    if local.is_some() && commit(root, &remote)?.is_none() {
+        ensure!(
+            !log.dry_run,
+            "Cannot compare '{branch}' with origin/{branch} without fetching its commit. A dry run does not fetch.\nUpdate '{branch}' from origin/{branch}, then retry. To create '{new_branch}' from the current HEAD anyway, pass --allow-stale."
+        );
         fetch(root, branch, log)?;
-        true
-    } else {
-        false
-    };
-    let (state, remedy) = match local.filter(|_| known) {
+    }
+    let (state, remedy) = match local {
         Some(local) => {
             let (ahead, behind) = counts(root, &local, &remote)?;
             if behind == 0 {

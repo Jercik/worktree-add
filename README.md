@@ -2,7 +2,7 @@
 
 Source: https://code.j4k.dev/j4k-oss/worktree-add. github.com/Jercik/worktree-add is a read-only mirror; open issues and pull requests on the Forge.
 
-Create a Git worktree next to your current repo for a branch, copy useful local files, install deps, and open it in your apps.
+Create a Git worktree for a branch, copy useful local files, install dependencies, and open it in your apps.
 
 ## Install
 
@@ -29,7 +29,7 @@ Running `worktree-add <branch>` from inside a repo:
 1. Normalizes `<branch>` by removing one prefix: `origin/foo`, `remotes/origin/foo`, `refs/remotes/origin/foo` and `refs/heads/foo` all name `foo`, and `refs/heads/origin/foo` names the local branch `origin/foo`.
 2. Refuses if that branch is already checked out in any worktree.
 3. Picks a destination next to your current repo: `../<repo>-<safe-branch>`.
-   - If the current checkout is a submodule inside a parent repo, it places the new worktree outside the parent repo so it does not show up as an untracked directory there.
+   - For a submodule, the destination sits beside the outermost parent repository, not inside it.
 4. If the destination exists, pass `--interactive` to be prompted for confirmation, or `--yes` to move it to the system trash without prompting. Without either flag, the command exits. The destination is moved to the trash only after every check against `origin/` has passed, so a refused run leaves it in place.
 5. Fetches `origin/<branch>` and refreshes your local branch when safe:
    - fast-forwards the local branch, once the destination is cleared, if it’s strictly behind `origin/<branch>`
@@ -45,8 +45,7 @@ Running `worktree-add <branch>` from inside a repo:
    (`node_modules`, `dist`, `.next`, caches, virtualenvs, etc.).
    - On the same APFS volume, copies of regular files share disk space until you edit them. Edits in one worktree do not change the other. Where cloning is unavailable, the files are copied normally.
    - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. Each skipped directory is named on stderr, for example `Skipping sources/codex (nested git repository).`
-8. Detects your package manager and installs dependencies with lockfile‑safe flags
-   (`npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable`, etc.).
+8. Detects the package manager and installs dependencies in the new worktree.
 9. If the project uses Next.js and supports it, runs `next typegen`.
 10. Opens the new worktree if you passed `--app` or `--open`.
 
@@ -72,21 +71,7 @@ If a later step fails or you interrupt the run, the tool removes the new worktre
 worktree-add <branch> [options]
 ```
 
-Run this inside an existing worktree of your project—the tool discovers the repo root from your current directory and creates the sibling worktree next to it.
-If that checkout is a submodule inside a parent repo, the new worktree is created outside the parent repo instead.
-
-Example:
-
-```bash
-# inside /my/path/my-app
-# reuses a local branch, tracks origin/<branch> if it exists, otherwise creates a new branch from current HEAD
-worktree-add feature/login-form
-```
-
-Run `worktree-add --help` for all options.
-
-A new branch from the current HEAD is created only when the branch does not already
-exist locally or on `origin/`. If `origin/` can’t be reached and the branch doesn’t exist locally, the tool aborts unless you pass `--offline`.
+Run this from any directory inside your checkout. Use `worktree-add --help` to see all options.
 
 Destination directory (assuming repo named `my-app`):
 
@@ -97,8 +82,8 @@ Destination directory (assuming repo named `my-app`):
 
 ## Choose a local branch
 
-To create a worktree for the local branch with the newest tip commit, skip
-branches that are already checked out. The full `refs/heads/` name keeps a
+This example selects the local branch with the newest tip commit among those
+not already checked out. The full `refs/heads/` name keeps a
 local branch such as `origin/example` from being read as `origin`'s `example`:
 
 ```bash
@@ -129,7 +114,7 @@ If `--open` is set and no apps are configured, the destination is opened with th
 To explicitly open nothing even when `--open` is set, pass `--app ""`.
 Whitespace-only values like `--app "   "` are treated as absent and do not override `WORKTREE_ADD_APP`.
 
-If launching an app fails to start, the worktree remains created.
+If the tool cannot launch an app, it warns and keeps the worktree.
 
 Platform note: on macOS the app value is passed to `open -a`, so use an application name like `Visual Studio Code` (or an `.app` path). On Linux/Windows it’s typically treated as an executable name/path.
 
@@ -155,10 +140,6 @@ function worktree-add
     env WORKTREE_ADD_APP=ghostty,code worktree-add $argv
 end
 ```
-
-## Agent rule
-
-If you are an automated agent, read and follow `AGENTS.md` (and `CLAUDE.md` if present) at the repo root before making changes.
 
 ## License
 

@@ -50,7 +50,9 @@ case "$*" in
 esac"#,
     );
     let output = repo.run(&["topic"], 0);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Skipping next typegen"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(
+        "Skipping next typegen: could not confirm support from the installed Next.js CLI."
+    ));
     assert!(
         repo.sandbox
             .path()
@@ -161,5 +163,55 @@ fn unavailable_executable_and_rejected_control_character_leave_the_checkout_in_p
             .path()
             .join("sample project-topic/tracked.txt")
             .is_file()
+    );
+}
+
+#[test]
+fn preview_describes_conditional_setup_without_a_destination() {
+    let repo = next_project();
+    let output = repo.run(&["topic", "--dry-run"], 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Would install dependencies if the new worktree has a package.json."));
+    assert!(
+        stderr
+            .contains("Would run next typegen for a Next.js app if its installed CLI supports it.")
+    );
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[test]
+fn replacement_preview_ignores_the_old_destination_when_planning_setup_and_copy() {
+    let repo = Repo::new();
+    fs::write(repo.checkout.join(".env"), "new").unwrap();
+    let old = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join(".env"), "old").unwrap();
+    fs::write(old.join("package.json"), r#"{"packageManager":"yarn@4"}"#).unwrap();
+    executable(&repo, "yarn", "touch version-probed\nprintf '4.0.0\\n'");
+    let output = repo.run(&["topic", "--yes", "--dry-run"], 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Would copy .env unless its path conflicts with the new checkout."));
+    assert!(!stderr.contains("yarn install"));
+    assert!(!old.join("version-probed").exists());
+    assert_eq!(fs::read(old.join(".env")).unwrap(), b"old");
+}
+
+#[test]
+fn reports_and_executes_npm_ci_for_a_locked_npm_project() {
+    let repo = Repo::new();
+    repo.npm(r#"test "$#" -eq 1 && printf '%s\n' "$1" > install-command"#);
+    fs::write(repo.checkout.join("package-lock.json"), "{}").unwrap();
+    repo.git(&["add", "package-lock.json"]);
+    repo.git(&["commit", "-m", "lock dependencies"]);
+    let output = repo.run(&["topic", "--verbose"], 0);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Running npm ci …"));
+    assert_eq!(
+        fs::read(
+            repo.sandbox
+                .path()
+                .join("sample project-topic/install-command")
+        )
+        .unwrap(),
+        b"ci\n"
     );
 }

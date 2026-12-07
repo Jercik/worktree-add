@@ -259,6 +259,35 @@ fn a_diverged_branch_is_refused_before_replacing_the_destination() {
 }
 
 #[test]
+fn preview_reports_when_checking_the_start_point_would_require_fetching() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&["clone", "-b", "main", "../upstream.git", "../other"]);
+    repo.git(&[
+        "-C",
+        "../other",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "remote-only",
+    ]);
+    repo.git(&["-C", "../other", "push", "origin", "main"]);
+
+    let result = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    assert!(diagnostic.contains("Cannot compare 'main' with origin/main without fetching"));
+    assert!(diagnostic.contains("Update 'main' from origin/main, then retry."));
+    assert!(
+        diagnostic.contains("To create 'topic' from the current HEAD anyway, pass --allow-stale.")
+    );
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%s", "refs/remotes/origin/main"]),
+        "base"
+    );
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[test]
 fn rejects_stale_start_points_unless_explicitly_allowed() {
     let repo = Repo::new();
     repo.git(&["commit", "--allow-empty", "-m", "upstream"]);
@@ -379,12 +408,11 @@ fn a_linked_checkout_cannot_be_replaced_by_a_different_branch_with_the_same_dire
     ]);
     let linked = repo.sandbox.path().join("sample project-feature-x");
     fs::write(linked.join("uncommitted"), "important").unwrap();
-    let output = repo
-        .cli()
-        .current_dir(&linked)
-        .args(["--yes", "--dry-run", "feature-x"])
-        .output()
-        .unwrap();
+    let mut cli = repo.cli();
+    // Linux trash stays in this fixture's XDG_DATA_HOME; do not authorize system trash elsewhere.
+    #[cfg(target_os = "linux")]
+    cli.arg("--yes");
+    let output = cli.current_dir(&linked).arg("feature-x").output().unwrap();
     expect_status(&output, 1);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("holds the checkout you are running from")

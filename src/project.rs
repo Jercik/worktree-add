@@ -69,6 +69,11 @@ fn offers_typegen(help: &[u8]) -> bool {
 }
 
 pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
+    if log.dry_run {
+        log.step("Would install dependencies if the new worktree has a package.json.");
+        log.step("Would run next typegen for a Next.js app if its installed CLI supports it.");
+        return Ok(());
+    }
     if !destination.join("package.json").try_exists()? {
         return Ok(());
     }
@@ -76,19 +81,9 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     let manager = detect(destination)?;
     let install = manager.install(destination);
     check_interrupted()?;
-    if install == ["npm", "ci"] {
-        log.step("Running npm ci (using package-lock.json) …");
-    } else {
-        log.step(format!("Running {} …", install.join(" ")));
-    }
-    if !log.dry_run {
-        execute(destination, install)?;
-    }
+    log.step(format!("Running {} …", install.join(" ")));
+    execute(destination, install)?;
     if !is_next_app(destination)? {
-        return Ok(());
-    }
-    if log.dry_run {
-        log.step("Would run next typegen if supported");
         return Ok(());
     }
     log.step("Checking Next.js CLI typegen support …");
@@ -102,7 +97,9 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
         log.step(format!("Running {} …", typegen.join(" ")));
         execute(destination, &typegen)?;
     } else {
-        log.warn("Skipping next typegen: installed Next.js CLI does not support this command.");
+        log.warn(
+            "Skipping next typegen: could not confirm support from the installed Next.js CLI.",
+        );
     }
     Ok(())
 }

@@ -41,7 +41,11 @@ fn local_files_do_not_follow_destination_symlinks_or_replace_dangling_ones() {
     fs::create_dir(repo.checkout.join("config")).unwrap();
     fs::write(repo.checkout.join("config/local"), "local settings").unwrap();
     fs::write(repo.checkout.join("settings"), "other settings").unwrap();
-    repo.run(&["topic", "--no-setup"], 0);
+    let result = repo.run(&["topic", "--no-setup", "--verbose"], 0);
+    assert!(
+        String::from_utf8_lossy(&result.stderr)
+            .contains("Skipped config/local (path conflicts with the new checkout).")
+    );
     let target = repo.sandbox.path().join("sample project-topic");
     assert_eq!(
         fs::read_link(target.join("settings")).unwrap(),
@@ -108,7 +112,7 @@ fn invalid_local_names_are_reported_together_but_skipped_directories_are_exempt(
 
 #[cfg(target_os = "macos")]
 #[test]
-fn checkout_shares_clean_apfs_data_but_obeys_git_content_and_metadata_rules() {
+fn checkout_preserves_git_content_and_metadata_and_isolates_edits() {
     use std::os::unix::fs::PermissionsExt;
     let repo = Repo::new();
     fs::create_dir(repo.checkout.join("src")).unwrap();
@@ -168,35 +172,8 @@ fn checkout_shares_clean_apfs_data_but_obeys_git_content_and_metadata_rules() {
         .unwrap();
     expect_status(&xattr, 1);
 
-    // Older Git cannot prove the hook list is empty, so tracked files use ordinary checkout.
-    let hook_list = repo
-        .command("git")
-        .args(["hook", "list", "post-checkout"])
-        .output()
-        .unwrap();
-    if hook_list.status.code() != Some(1) {
-        eprintln!("Skipping block-sharing check: git hook list is unavailable");
-        return;
-    }
-    let ids = Command::new("/usr/bin/swift")
-        .args(["-e", r#"
-import Foundation
-let files = try CommandLine.arguments.dropFirst().map {
-    try URL(fileURLWithPath: $0).resourceValues(forKeys: [.volumeSupportsFileCloningKey, .fileContentIdentifierKey])
-}
-func shared(_ a: Int, _ b: Int) -> Bool {
-    files[a].fileContentIdentifier != nil && files[a].fileContentIdentifier == files[b].fileContentIdentifier
-}
-if files[0].volumeSupportsFileCloning == false { print("unsupported") }
-else { print(shared(0, 1), shared(2, 3)) }
-"#])
-        .arg(repo.checkout.join("src/clean")).arg(target.join("src/clean"))
-        .arg(repo.checkout.join(".env")).arg(target.join(".env")).output().unwrap();
-    expect_status(&ids, 0);
-    let shared = String::from_utf8(ids.stdout).unwrap();
-    if shared.trim() != "unsupported" {
-        assert_eq!(shared.trim(), "true true");
-    }
+    assert_eq!(fs::read(target.join("src/clean")).unwrap(), b"unchanged\n");
+    assert_eq!(fs::read(target.join(".env")).unwrap(), b"local file\n");
     fs::write(target.join("src/clean"), "separate\n").unwrap();
     fs::write(target.join(".env"), "separate\n").unwrap();
     assert_eq!(
@@ -206,5 +183,56 @@ else { print(shared(0, 1), shared(2, 3)) }
     assert_eq!(
         fs::read(repo.checkout.join(".env")).unwrap(),
         b"local file\n"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn checkout_shares_clean_file_data_when_the_volume_and_git_support_it() {
+    let repo = Repo::new();
+    fs::write(repo.checkout.join(".env"), "local file\n").unwrap();
+    repo.run(&["topic", "--no-setup"], 0);
+    let target = repo.sandbox.path().join("sample project-topic");
+    super::executable(&repo, "post-checkout", "exit 0");
+    let hooks = repo
+        .command("git")
+        .args([
+            "-c",
+            "core.hooksPath=../bin",
+            "hook",
+            "list",
+            "post-checkout",
+        ])
+        .output()
+        .unwrap();
+    let ids = Command::new("/usr/bin/swift")
+        .args(["-e", r#"
+import Foundation
+let files = try CommandLine.arguments.dropFirst().map {
+    try URL(fileURLWithPath: $0).resourceValues(forKeys: [.volumeSupportsFileCloningKey, .fileContentIdentifierKey])
+}
+guard let canClone = files[0].volumeSupportsFileCloning else { fatalError("Unknown volume cloning capability") }
+func shared(_ source: Int, _ destination: Int) -> Bool {
+    guard let id = files[source].fileContentIdentifier else { return false }
+    return id == files[destination].fileContentIdentifier
+}
+print(canClone, shared(0, 1), shared(2, 3))
+"#])
+        .arg(repo.checkout.join("tracked.txt"))
+        .arg(target.join("tracked.txt"))
+        .arg(repo.checkout.join(".env"))
+        .arg(target.join(".env"))
+        .output()
+        .unwrap();
+    expect_status(&ids, 0);
+    let observations = String::from_utf8(ids.stdout).unwrap();
+    let hook_listing = hooks.status.success();
+    // Columns: filesystem can clone, tracked files share data, local files share data.
+    assert!(
+        matches!(
+            (hook_listing, observations.trim()),
+            (true, "true true true") | (false, "true false true") | (_, "false false false")
+        ),
+        "git hook listing: {hook_listing}, filesystem observations: {observations}"
     );
 }

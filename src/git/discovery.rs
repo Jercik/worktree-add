@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{bytes, check_output, local_ref, os_string, path_output, raw};
+use super::{
+    check_output, command, local_ref, os_string, output_without_cancellation, path_output, raw,
+};
 
 pub(super) struct Worktrees {
     primary: PathBuf,
@@ -32,7 +34,14 @@ impl Worktrees {
         let list = raw(root, &["worktree", "list", "--porcelain", "-z"])?;
         // Git before 2.36 supports porcelain but not its NUL-delimited form.
         let (output, delimiter) = if list.status.code() == Some(129) {
-            (bytes(root, &["worktree", "list", "--porcelain"])?, b'\n')
+            (
+                output_without_cancellation(command(root).args([
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                ]))?,
+                b'\n',
+            )
         } else {
             (check_output(list, "worktree list")?, 0)
         };

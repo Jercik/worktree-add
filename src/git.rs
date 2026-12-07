@@ -74,7 +74,7 @@ pub fn command(cwd: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn check_output(output: Output, operation: &str) -> Result<Vec<u8>> {
+fn check_output(output: Output, operation: &str) -> Result<Vec<u8>> {
     if !output.status.success() {
         let diagnostic = String::from_utf8_lossy(&output.stderr);
         bail!(
@@ -86,6 +86,47 @@ pub(crate) fn check_output(output: Output, operation: &str) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
+fn arguments(command: &Command) -> String {
+    command
+        .get_args()
+        .map(OsStr::to_string_lossy)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn checked_command(command: &Command, output: std::io::Result<Output>) -> Result<Vec<u8>> {
+    let output = output.context("Could not run git")?;
+    let mut args = command.get_args();
+    let operation = loop {
+        match args.next() {
+            Some(arg) if arg == "-c" => {
+                args.next();
+            }
+            Some(arg) => break arg.to_string_lossy(),
+            None => break "command".into(),
+        }
+    };
+    if matches!(operation.as_ref(), "worktree" | "hook")
+        && let Some(subcommand) = args.next()
+    {
+        return check_output(
+            output,
+            &format!("{operation} {}", subcommand.to_string_lossy()),
+        );
+    }
+    check_output(output, &operation)
+}
+
+pub(crate) fn interruptible_output(command: &mut Command) -> Result<Vec<u8>> {
+    let result = crate::process::output(command);
+    checked_command(command, result)
+}
+
+pub(crate) fn output_without_cancellation(command: &mut Command) -> Result<Vec<u8>> {
+    let result = command.output();
+    checked_command(command, result)
+}
+
 fn raw<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Output> {
     command(cwd)
         .args(args)
@@ -93,12 +134,8 @@ fn raw<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Output> {
         .context("Could not run git")
 }
 
-pub(crate) fn bytes<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Vec<u8>> {
-    check_output(raw(cwd, args)?, &args[0].as_ref().to_string_lossy())
-}
-
 fn run(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = bytes(cwd, args)?;
+    let output = output_without_cancellation(command(cwd).args(args))?;
     Ok(String::from_utf8(output)?
         .trim_end_matches(['\r', '\n'])
         .to_owned())
@@ -141,7 +178,7 @@ fn os_string(bytes: &[u8]) -> Result<OsString> {
 }
 
 fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
-    let output = bytes(cwd, args)?;
+    let output = output_without_cancellation(command(cwd).args(args))?;
     let path = output.strip_suffix(b"\n").unwrap_or(&output);
     #[cfg(windows)]
     let path = path.strip_suffix(b"\r").unwrap_or(path);
@@ -150,9 +187,9 @@ fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
 
 fn network(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
     crate::check_interrupted()?;
-    let output = crate::process::output(command(cwd).args(args)).context("Could not run git")?;
+    let output = interruptible_output(command(cwd).args(args));
     crate::check_interrupted()?;
-    check_output(output, args[0])
+    output
 }
 
 fn origin_ref(branch: &str) -> String {
@@ -192,4 +229,22 @@ fn fetch(root: &Path, branch: &str, log: &Logger) -> Result<()> {
     let refspec = format!("+{}:{}", local_ref(branch), origin_ref(branch));
     network(root, &["fetch", "origin", "--", &refspec])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_policy_does_not_change_the_git_failure_message() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut git = command(cwd.path());
+        git.args(["-c", "core.hooksPath=unused", "update-index", "--refresh"]);
+        let interruptible = interruptible_output(&mut git).unwrap_err().to_string();
+        let uninterrupted = output_without_cancellation(&mut git)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(interruptible, uninterrupted);
+        assert!(uninterrupted.starts_with("git update-index failed ("));
+    }
 }

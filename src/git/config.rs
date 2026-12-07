@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{bytes, commit, local_ref, os_string, path_output};
+use super::{command, commit, local_ref, os_string, output_without_cancellation, path_output};
 
 #[derive(Debug)]
 pub(super) struct BranchConfig(BTreeMap<String, Vec<OsString>>);
@@ -14,7 +14,9 @@ impl BranchConfig {
     pub fn read(root: &Path, branch: &str) -> Result<Self> {
         Self::parse(
             branch,
-            &bytes(root, &["config", "--local", "--null", "--list"])?,
+            &output_without_cancellation(
+                command(root).args(["config", "--local", "--null", "--list"]),
+            )?,
         )
     }
 
@@ -69,9 +71,15 @@ impl BranchConfig {
                 commit(root, &local_ref(branch))?.is_none(),
                 "Branch '{branch}' was recreated; leaving its configuration unchanged"
             );
-            let args = [OsStr::new("config"), "--file".as_ref(), lock.as_os_str()];
-            let list = ["--null".as_ref(), "--list".as_ref()];
-            let current = Self::parse(branch, &bytes(root, &[args.as_slice(), &list].concat())?)?;
+            let config_command = || {
+                let mut cmd = command(root);
+                cmd.args(["config", "--file"]).arg(&lock);
+                cmd
+            };
+            let current = Self::parse(
+                branch,
+                &output_without_cancellation(config_command().args(["--null", "--list"]))?,
+            )?;
             let mut edited = false;
             for key in changed {
                 if current.0.get(key) != after.0.get(key) {
@@ -82,27 +90,17 @@ impl BranchConfig {
                 if let Some(previous) = previous {
                     let mut values = previous.iter();
                     if let Some(first) = values.next() {
-                        bytes(
-                            root,
-                            &[
-                                args.as_slice(),
-                                &["--replace-all".as_ref(), key, first.as_os_str()],
-                            ]
-                            .concat(),
+                        output_without_cancellation(
+                            config_command().arg("--replace-all").arg(key).arg(first),
                         )?;
                     }
                     for value in values {
-                        bytes(
-                            root,
-                            &[args.as_slice(), &["--add".as_ref(), key, value.as_os_str()]]
-                                .concat(),
+                        output_without_cancellation(
+                            config_command().arg("--add").arg(key).arg(value),
                         )?;
                     }
                 } else {
-                    bytes(
-                        root,
-                        &[args.as_slice(), &["--unset-all".as_ref(), key]].concat(),
-                    )?;
+                    output_without_cancellation(config_command().arg("--unset-all").arg(key))?;
                 }
                 edited = true;
             }

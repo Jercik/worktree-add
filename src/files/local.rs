@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use super::nul_fields;
 use crate::Logger;
-use crate::git::bytes as git_bytes;
+use crate::git::{command, output_without_cancellation};
 
 const GENERATED_DIRS: &[&[u8]] = &[
     b"node_modules",
@@ -119,7 +119,7 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
         if ignored {
             args.push("--ignored");
         }
-        let bytes = git_bytes(source, &args)?;
+        let bytes = output_without_cancellation(command(source).args(args))?;
         for entry in nul_fields(&bytes)? {
             crate::check_interrupted()?;
             if generated(entry) || !seen.insert(entry.to_vec()) {
@@ -159,29 +159,27 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
 
     for name in names {
         crate::check_interrupted()?;
+        if log.dry_run {
+            log.detail(format!(
+                "Would copy {name} unless its path conflicts with the new checkout."
+            ));
+            continue;
+        }
         let relative = Path::new(&name);
         let target = destination.join(relative);
-        let message = copy_if_absent(source, destination, relative, log.dry_run)
+        let message = copy_if_absent(source, destination, relative)
             .with_context(|| format!("Copying local file {name} to {}", target.display()))?;
         log.detail(message);
     }
     Ok(())
 }
 
-fn copy_if_absent(
-    source: &Path,
-    destination: &Path,
-    relative: &Path,
-    dry_run: bool,
-) -> io::Result<String> {
+fn copy_if_absent(source: &Path, destination: &Path, relative: &Path) -> io::Result<String> {
     let path = relative.display();
     let target = destination.join(relative);
-    let skipped = || format!("Skipped {path} (destination already exists).");
-    if !ensure_parents(destination, relative, dry_run)? || metadata(&target)?.is_some() {
+    let skipped = || format!("Skipped {path} (path conflicts with the new checkout).");
+    if !ensure_parents(destination, relative)? || metadata(&target)?.is_some() {
         return Ok(skipped());
-    }
-    if dry_run {
-        return Ok(format!("Would copy {path}"));
     }
     match copy_entry(&source.join(relative), &target) {
         Ok(()) => Ok(format!("Copied {path}")),
@@ -190,16 +188,14 @@ fn copy_if_absent(
     }
 }
 
-fn ensure_parents(root: &Path, relative: &Path, dry_run: bool) -> io::Result<bool> {
+fn ensure_parents(root: &Path, relative: &Path) -> io::Result<bool> {
     let mut path = root.to_path_buf();
     for part in relative.parent().into_iter().flat_map(Path::components) {
         path.push(part);
-        if !dry_run {
-            match fs::create_dir(&path) {
-                Ok(()) => continue,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
+        match fs::create_dir(&path) {
+            Ok(()) => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
         }
         match metadata(&path)? {
             Some(info) if !info.is_dir() => return Ok(false),

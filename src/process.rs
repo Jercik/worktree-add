@@ -163,7 +163,7 @@ fn run(command: &mut Command) -> io::Result<Output> {
             }
         }
         let streams = read_streams(child.stdout.take(), child.stderr.take())?;
-        // Reserve the group leader's PID until cancellation is disarmed.
+        // Reaping now could let cancellation signal an unrelated group that reused the leader's PID.
         wait_exit(WaitIdOptions::empty())?;
         Ok(streams)
     })();
