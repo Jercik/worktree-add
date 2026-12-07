@@ -1,0 +1,42 @@
+[package]
+name = "worktree-add"
+version = "3.0.0"
+edition = "2024"
+rust-version = "1.90.0"
+description = "Create a Git worktree with local files and project dependencies"
+license = "MIT"
+repository = "https://code.j4k.dev/j4k-oss/worktree-add"
+readme = "README.md"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+reflink-copy = "0.1.32"
+same-file = "1"
+serde_json = "1"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash = "5"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4"
+rustix = { version = "1", features = ["process"] }
+nix = { version = "0.32", features = ["signal", "term"] }
+
+[target.'cfg(windows)'.dependencies]
+ctrlc = "3"
+shared_child = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+regex = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tempfile = "3"
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"

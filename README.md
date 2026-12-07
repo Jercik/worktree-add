@@ -4,6 +4,24 @@ Source: https://code.j4k.dev/j4k-oss/worktree-add. github.com/Jercik/worktree-ad
 
 Create a Git worktree next to your current repo for a branch, copy useful local files, install deps, and open it in your apps.
 
+## Install
+
+On Apple Silicon Macs, download the archive ending in `aarch64-apple-darwin.tar.gz` from the [latest release](https://code.j4k.dev/j4k-oss/worktree-add/releases/latest). Extract `worktree-add` to a directory on your `PATH`.
+
+To build from source instead, run this from a checkout of the release you want:
+
+```sh
+cargo install --locked --path .
+```
+
+If you installed an earlier version with npm or pnpm, remove it with the same package manager before switching. For example, run `npm uninstall -g @j4k-oss/worktree-add` for the scoped npm package. Version 3 and later run as a native executable; replace any `npx` invocation with `worktree-add`.
+
+From inside the repository where you want a worktree:
+
+```sh
+worktree-add feature/login-form
+```
+
 ## What it does
 
 Running `worktree-add <branch>` from inside a repo:
@@ -42,58 +60,10 @@ If a later step fails or you interrupt the run, the tool removes the new worktre
 
 ## Requirements
 
-- Node.js ≥ 26.0.0
 - Git with `git worktree` support
 - Git 2.42 or newer to create a worktree in a repository with no commits yet. Older versions exit with an error that names the requirement.
 - A package manager when `package.json` is present, unless you pass `--no-setup`
 - Git credentials configured for `origin/` (the tool is non-interactive and won’t prompt for authentication)
-
-## Install / run
-
-Releases publish only as `@j4k-oss/worktree-add` on the `code.j4k.dev` registry, which reads anonymously. The unscoped `worktree-add` package on npmjs.org is deprecated and gets no updates.
-
-A command that doesn't map the scope to `code.j4k.dev` looks on npmjs.org, finds nothing, and fails with a 404. Map it once in `~/.npmrc`:
-
-```ini
-@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/
-```
-
-You usually don’t need a global install. The inline registry flag is enough for a single `npx` run. Keep the `~/.npmrc` line for global installs: without it, `npm update -g` and `npm outdated -g` look the scoped name up on npmjs.org.
-
-If you installed the unscoped package globally, remove it first (`npm uninstall -g worktree-add` or `pnpm remove -g worktree-add`). Both packages provide the `worktree-add` command: npm stops with `EEXIST`, and pnpm keeps running the old copy.
-
-```bash
-# inside /my/path/my-app
-# one‑off
-npx -y --@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/ @j4k-oss/worktree-add@latest feature/my-branch
-
-# or install globally
-npm install -g --@j4k-oss:registry=https://code.j4k.dev/api/packages/j4k-oss/npm/ @j4k-oss/worktree-add
-worktree-add feature/my-branch
-```
-
-pnpm rejects the inline flag, so a global pnpm install relies on the `~/.npmrc` line above:
-
-```bash
-pnpm add -g @j4k-oss/worktree-add
-```
-
-To add it to a pnpm project instead, map the scope and exempt it from `minimumReleaseAge` in `pnpm-workspace.yaml`, then add the package:
-
-```yaml
-registries:
-  "@j4k-oss": https://code.j4k.dev/api/packages/j4k-oss/npm/
-minimumReleaseAgeExclude:
-  - "@j4k-oss/*"
-```
-
-```bash
-pnpm add -D @j4k-oss/worktree-add
-```
-
-After a project-local install, run the examples with `pnpm exec worktree-add` in place of `worktree-add`. Global installs expose `worktree-add` directly.
-
-Run it from anywhere inside an existing worktree of the repo.
 
 ## Usage
 
@@ -113,20 +83,7 @@ Example:
 worktree-add feature/login-form
 ```
 
-Common options:
-
-```text
-  -a, --app <name>   Open the worktree in an app (repeatable)
-  -o, --open         Open the worktree after creating it
-  --offline          Create from HEAD when origin can't be reached
-  --allow-stale      Create from HEAD even when the current branch is behind origin
-  --no-copy          Skip copying untracked and ignored local files
-  --no-setup         Skip dependency installation and Next.js type generation
-  -y, --yes          Skip confirmation and replace existing destination
-  --interactive      Allow confirmation prompts (requires a TTY)
-  --dry-run          Show what would happen without making changes
-  --verbose          Show progress messages on stderr
-```
+Run `worktree-add --help` for all options.
 
 A new branch from the current HEAD is created only when the branch does not already
 exist locally or on `origin/`. If `origin/` can’t be reached and the branch doesn’t exist locally, the tool aborts unless you pass `--offline`.
@@ -159,7 +116,7 @@ For the first available feature branch by name, use `--sort=refname` and
 ## App control
 
 After creating the worktree, the tool can open it in one or more apps. Nothing is opened by default.
-App names are executed on your machine, so only use values you trust. Validation is a UX guardrail (not a security boundary): it only blocks control characters to prevent common mistakes, while other punctuation is allowed because `open` uses platform launchers (macOS `open`, Windows PowerShell) and makes no security guarantees.
+App names can launch programs on your machine, so use only values you trust. The command rejects names containing control characters.
 Arguments are not parsed: values like `code -w` are treated as part of the app name and will likely fail.
 
 1. `--app <name>` flag (repeatable): `worktree-add feature/foo --app ghostty --app code`

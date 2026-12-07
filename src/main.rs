@@ -1,0 +1,123 @@
+mod apps;
+mod destination;
+mod files;
+mod git;
+mod logger;
+mod process;
+mod project;
+
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, error::ErrorKind};
+use logger::Logger;
+use process::{check_interrupted, interrupted};
+
+#[derive(Parser)]
+#[command(
+    name = "worktree-add",
+    args_override_self = true,
+    about,
+    version,
+    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. Use --app \"\" with --open to open nothing.\nRequires Git; project setup also needs a package manager when package.json is present."
+)]
+struct Options {
+    /// Branch name for the worktree
+    branch: String,
+    /// Open the worktree in an app (repeatable)
+    #[arg(short, long, allow_hyphen_values = true, value_name = "NAME")]
+    app: Vec<String>,
+    /// Open using WORKTREE_ADD_APP or the OS default handler
+    #[arg(short, long)]
+    open: bool,
+    /// Allow a new branch from HEAD when origin cannot be reached
+    #[arg(long)]
+    offline: bool,
+    /// Allow a new branch from HEAD even when behind origin
+    #[arg(long)]
+    allow_stale: bool,
+    /// Skip copying untracked and ignored local files
+    #[arg(long)]
+    no_copy: bool,
+    /// Skip dependency installation and Next.js type generation
+    #[arg(long)]
+    no_setup: bool,
+    /// Move an existing destination to trash without prompting
+    #[arg(short, long)]
+    yes: bool,
+    /// Preview the operation without making changes
+    #[arg(long)]
+    dry_run: bool,
+    /// Allow confirmation prompts (requires a TTY)
+    #[arg(long)]
+    interactive: bool,
+    /// Show progress on stderr
+    #[arg(long)]
+    verbose: bool,
+}
+
+fn run(options: Options, log: &Logger) -> Result<()> {
+    process::install_handler()?;
+    let plan = git::WorktreePlan::prepare(
+        &std::env::current_dir()?,
+        &options.branch,
+        options.offline,
+        options.allow_stale,
+        log,
+    )?;
+    check_interrupted()?;
+    if !destination::clear(&plan, options.yes, options.interactive, log)? {
+        return check_interrupted();
+    }
+    plan.create(log, || {
+        check_interrupted()?;
+        if options.no_copy {
+            log.skipped("copying untracked and ignored local files (--no-copy).");
+        } else {
+            files::copy_untracked_files(&plan.root, &plan.destination, log)?;
+        }
+        check_interrupted()?;
+        if options.no_setup {
+            log.skipped(
+                "project setup (--no-setup): dependency installation and Next.js type generation.",
+            );
+        } else {
+            project::setup(&plan.destination, log)?;
+        }
+        check_interrupted()?;
+        apps::open(&plan.destination, &options.app, options.open, log);
+        check_interrupted()
+    })
+}
+
+fn main() -> ExitCode {
+    let options = match Options::try_parse() {
+        Ok(options) => options,
+        Err(error) if error.kind() == ErrorKind::DisplayVersion => {
+            println!("{}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            let code = if error.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+            let _ = error.print();
+            return code;
+        }
+    };
+    let log = Logger::new(options.verbose, options.dry_run);
+    let result = run(options, &log);
+    if interrupted() {
+        log.warn("Received SIGINT. Aborting.");
+        return ExitCode::from(130);
+    }
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}

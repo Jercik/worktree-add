@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Rendered by j4k-align from https://code.j4k.dev/j4k/align/src/branch/main/templates/repo/githook-pre-commit-pnpm.sh.hbs
-# Direct edits are drift and are overwritten on the next targeted `--fix`; edit the template.
+# Generated file. Edit the source template instead.
 # Native Git hook - enable with: git config core.hooksPath .githooks
 set -euo pipefail
 
@@ -14,3 +13,65 @@ ignored_staged_paths=(
 )
 
 git diff --cached --check -- . "${ignored_staged_paths[@]}"
+
+if git diff --cached --quiet -- . "${ignored_staged_paths[@]}"; then
+  exit 0
+fi
+
+if ! command -v cargo >/dev/null 2>&1; then
+  printf '%s\n' 'cargo is required to run the Rust pre-commit checks.' >&2
+  exit 127
+fi
+
+git_common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+# Cargo and rustup search parent directories for configuration, so a shared temp directory is not a suitable parent.
+user_home=$(cd "${HOME:?}" && pwd -P)
+snapshot=$(mktemp -d "$user_home/.rust-pre-commit.XXXXXX")
+cleanup() {
+  if [[ -f $snapshot/tree/.git ]]; then
+    git --git-dir="$git_common_dir" worktree remove --force --force "$snapshot/tree"
+  fi
+  rm -rf "${snapshot:?}"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 143' TERM
+
+# Keep write-tree's cache-tree update out of the index Git is committing.
+cp "$(git rev-parse --git-path index)" "$snapshot/index"
+snapshot_tree=$(GIT_INDEX_FILE="$snapshot/index" git write-tree)
+snapshot_commit=$(
+  set -e
+  snapshot_parent=()
+  if git rev-parse --quiet --verify HEAD >/dev/null; then
+    snapshot_parent=(-p HEAD)
+  fi
+  # During a merge, give the snapshot commit HEAD and every MERGE_HEAD entry as parents, so checks that judge history see the merge.
+  merge_head_file=$(git rev-parse --git-path MERGE_HEAD)
+  if [[ -f $merge_head_file ]]; then
+    while IFS= read -r merge_parent; do
+      if [[ -n $merge_parent ]]; then
+        snapshot_parent+=(-p "$merge_parent")
+      fi
+    done < "$merge_head_file"
+  fi
+  git commit-tree "${snapshot_parent[@]+"${snapshot_parent[@]}"}" -m "pre-commit snapshot" "$snapshot_tree"
+)
+
+# Checks resolve git from the snapshot; like git entering a submodule, they keep `git -c` settings.
+for git_local_env_var in $(git rev-parse --local-env-vars); do
+  case "$git_local_env_var" in
+    GIT_CONFIG_PARAMETERS | GIT_CONFIG_COUNT) ;;
+    *) unset "$git_local_env_var" ;;
+  esac
+done
+git --git-dir="$git_common_dir" -c worktree.useRelativePaths=false -c core.hooksPath=/dev/null -c core.sparseCheckout=false worktree add --quiet --detach "$snapshot/tree" "$snapshot_commit"
+(
+  cd "$snapshot/tree"
+  cargo fmt --all --check
+  # Shared Cargo fingerprints can mark another checkout's older, different source as fresh.
+  cargo clippy --locked --target-dir ../target --config 'build.build-dir="../target"' \
+    --all-targets --all-features -- -D warnings
+)

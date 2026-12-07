@@ -1,0 +1,227 @@
+---
+# Generated file. Edit the source template instead.
+name: Build
+
+on:
+  pull_request:
+    branches: ["main"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Release binaries
+    # Fork and AGit PRs skip this job, and Forgejo counts the skip as a pass;
+    # commit-msg.yml's same-repo-pr job fails them instead. When a trusted
+    # user reopens one whose poster lacks Actions trust, Forgejo runs this base
+    # copy unapproved against the PR head. AGit flow 1 reuses this repo's identity;
+    # toJSON rejects a missing, null, '' or '0' flow that a bare == 0 would admit.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      toJSON(github.event.pull_request.flow) == '0'
+    runs-on: ubuntu-latest
+    # The image bakes every tool this job runs, so the job installs nothing:
+    # rustup and pip would fetch from external hosts on every run.
+    container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index/
+            /usr/local/cargo/registry/cache/
+            /usr/local/cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build and check the release binaries
+        run: |
+          node --input-type=module - <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { appendFileSync, readFileSync } from "node:fs";
+          import path from "node:path";
+
+          function rootCargoRelease(metadata) {
+            const manifest = metadata.workspace_root + "/Cargo.toml";
+            const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
+            if (rootPackage === undefined) {
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              process.exit(1);
+            }
+            const settings = rootPackage.metadata?.j4k;
+            if (settings !== undefined && (settings === null || typeof settings !== "object" || Array.isArray(settings))) {
+              console.error("::error::package.metadata.j4k must be a table.");
+              process.exit(1);
+            }
+            const platform = settings?.["release-platform"];
+            if (platform !== undefined && platform !== "linux-gnu") {
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu.");
+              process.exit(1);
+            }
+            return { rootPackage, platform: platform ?? "darwin" };
+          }
+
+          const MH_MAGIC_64 = 0xfeedfacf;
+          const CPU_TYPE_ARM64 = 0x0100000c;
+          const LC_CODE_SIGNATURE = 0x1d;
+          const CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0;
+          const CSMAGIC_CODEDIRECTORY = 0xfade0c02;
+          const CSSLOT_CODEDIRECTORY = 0;
+          const CS_ADHOC = 0x2;
+
+          function fail(message) {
+            console.error("::error::" + message);
+            process.exit(1);
+          }
+
+          function signatureProblem(bytes, offset, size) {
+            if (size < 12 || offset + size > bytes.length) {
+              return "has a code signature that lies outside the file";
+            }
+            const blob = bytes.subarray(offset, offset + size);
+            if (blob.readUInt32BE(0) !== CSMAGIC_EMBEDDED_SIGNATURE) {
+              return "has a code signature that is not an embedded signature";
+            }
+            const count = blob.readUInt32BE(8);
+            for (let index = 0; index < count; index += 1) {
+              const entry = 12 + index * 8;
+              if (entry + 8 > blob.length) {
+                return "has a truncated code signature index";
+              }
+              if (blob.readUInt32BE(entry) !== CSSLOT_CODEDIRECTORY) {
+                continue;
+              }
+              const directory = blob.readUInt32BE(entry + 4);
+              if (directory + 16 > blob.length || blob.readUInt32BE(directory) !== CSMAGIC_CODEDIRECTORY) {
+                return "has a malformed code directory";
+              }
+              return (blob.readUInt32BE(directory + 12) & CS_ADHOC) === 0 ? "has a code signature that is not ad-hoc" : undefined;
+            }
+            return "has a code signature without a code directory";
+          }
+
+          function machOProblem(bytes) {
+            if (bytes.length < 32 || bytes.readUInt32LE(0) !== MH_MAGIC_64) {
+              return "is not a 64-bit Mach-O file";
+            }
+            if (bytes.readUInt32LE(4) !== CPU_TYPE_ARM64) {
+              return "is not built for arm64";
+            }
+            let offset = 32;
+            for (let index = 0, count = bytes.readUInt32LE(16); index < count; index += 1) {
+              if (offset + 8 > bytes.length) {
+                return "has a truncated load command table";
+              }
+              const command = bytes.readUInt32LE(offset);
+              const size = bytes.readUInt32LE(offset + 4);
+              if (command === LC_CODE_SIGNATURE) {
+                if (size < 16 || offset + 16 > bytes.length) {
+                  return "has a malformed code signature load command";
+                }
+                return signatureProblem(bytes, bytes.readUInt32LE(offset + 8), bytes.readUInt32LE(offset + 12));
+              }
+              if (size < 8) {
+                return "has a malformed load command";
+              }
+              offset += size;
+            }
+            return "has no embedded code signature (LC_CODE_SIGNATURE)";
+          }
+
+          function elfProblem(bytes, machine, interpreter) {
+            if (bytes.length < 64 || bytes.readUInt32BE(0) !== 0x7f454c46 || bytes[4] !== 2 || bytes[5] !== 1) {
+              return "is not a little-endian 64-bit ELF file";
+            }
+            if (![2, 3].includes(bytes.readUInt16LE(16))) {
+              return "is not an ELF executable";
+            }
+            const actualMachine = bytes.readUInt16LE(18);
+            if (actualMachine !== machine) {
+              return "has ELF machine " + actualMachine + ", expected " + machine;
+            }
+            const table = Number(bytes.readBigUInt64LE(32));
+            const size = bytes.readUInt16LE(54);
+            const count = bytes.readUInt16LE(56);
+            if (size < 56 || table + size * count > bytes.length) {
+              return "has an invalid ELF program header table";
+            }
+            for (let index = 0; index < count; index += 1) {
+              const header = table + size * index;
+              if (bytes.readUInt32LE(header) === 3) {
+                const offset = Number(bytes.readBigUInt64LE(header + 8));
+                const length = Number(bytes.readBigUInt64LE(header + 32));
+                if (offset + length > bytes.length || bytes.toString("latin1", offset, offset + length) !== interpreter + "\0") {
+                  return "does not use the GNU interpreter " + interpreter;
+                }
+                return undefined;
+              }
+            }
+            return "has no ELF interpreter";
+          }
+
+          const outputFile = process.env.GITHUB_OUTPUT;
+          if (outputFile === undefined) {
+            fail("GITHUB_OUTPUT is not set.");
+          }
+          const metadataRun = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "inherit"],
+          });
+          if (metadataRun.error !== undefined || metadataRun.status !== 0) {
+            fail("cargo metadata failed" + (metadataRun.error === undefined ? "." : ": " + metadataRun.error.message));
+          }
+          const metadata = JSON.parse(metadataRun.stdout);
+          const { rootPackage, platform } = rootCargoRelease(metadata);
+          const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
+          if (binaries.length === 0) {
+            fail("The root package " + rootPackage.name + " has no binary target.");
+          }
+
+          const targets = {
+            "darwin": [
+              {
+                "triple": "aarch64-apple-darwin"
+              }
+            ],
+            "linux-gnu": [
+              {
+                "triple": "x86_64-unknown-linux-gnu",
+                "machine": 62,
+                "interpreter": "/lib64/ld-linux-x86-64.so.2"
+              },
+              {
+                "triple": "aarch64-unknown-linux-gnu",
+                "machine": 183,
+                "interpreter": "/lib/ld-linux-aarch64.so.1",
+                "linker": "aarch64-linux-gnu-gcc"
+              }
+            ]
+          }[platform];
+          for (const { triple, machine, interpreter, linker } of targets) {
+            const args = [platform === "darwin" ? "zigbuild" : "build", "--release", "--locked", "--target", triple];
+            const build = spawnSync("cargo", args, {
+              stdio: "inherit",
+              env: linker !== undefined ? {
+                ...process.env,
+                ["CARGO_TARGET_" + triple.toUpperCase().replaceAll("-", "_") + "_LINKER"]: linker,
+                ["CC_" + triple.replaceAll("-", "_")]: linker,
+              } : process.env,
+            });
+            if (build.error !== undefined || build.status !== 0) {
+              fail("cargo " + args.join(" ") + " failed" + (build.error === undefined ? "." : ": " + build.error.message));
+            }
+            for (const name of binaries) {
+              const file = path.join(metadata.target_directory, triple, "release", name);
+              const bytes = readFileSync(file);
+              const problem = platform === "darwin" ? machOProblem(bytes) : elfProblem(bytes, machine, interpreter);
+              if (problem !== undefined) {
+                fail(file + " " + problem + ".");
+              }
+              console.log("Verified " + file + " for " + triple + ".");
+            }
+          }
+          appendFileSync(outputFile, "target_directory=" + metadata.target_directory + "\ntargets=" + targets.map(({ triple }) => triple).join(" ") + "\nbinaries=" + binaries.join(" ") + "\n");
+          EOF

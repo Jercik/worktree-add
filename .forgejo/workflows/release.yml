@@ -1,11 +1,6 @@
 ---
-# Rendered by j4k-align from https://code.j4k.dev/j4k/align/src/branch/main/templates/workflows/release-forgejo.yml.hbs
-# Direct edits are drift and are overwritten on the next targeted `--fix`; edit the template.
+# Generated file. Edit the source template instead.
 name: Release
-
-# Pull request checks test the head, not its merge with the current base, so the release
-# gate verifies the merged revision before publishing: it runs the managed quality suite,
-# or reuses a pull request pass on the same tree (https://code.j4k.dev/j4k/align/src/branch/main/docs/adr/0004-forgejo-checks-reuse-same-tree-passes.md).
 
 on:
   push:
@@ -13,298 +8,74 @@ on:
 
 concurrency:
   group: ${{ github.repository }}-release-forgejo
-  # Never cancel: a run cancelled mid-release can leave a tag without its published artifacts.
+  # Never cancel: runs queue, so a run never deletes the draft of a run still publishing.
   cancel-in-progress: false
 
-# Forgejo ignores GitHub's `permissions:` block for OIDC token requests.
-enable-openid-connect: true
-
-# A pnpm script or `pnpm exec` can trigger an implicit install when dependencies
-# have drifted. That install runs lifecycle scripts even if an earlier install used
-# --ignore-scripts. pnpm ignores the npm_config_ spelling of this setting.
 env:
-  pnpm_config_verify_deps_before_run: "false"
-  # An in-tree store would put node_modules above the global virtual store's package
-  # files and mask dependency-declaration leaks from TypeScript; keep it out of the workspace.
-  # The cache version includes this path. A different path misses the store saved by pnpm-store.yml.
-  pnpm_config_store_dir: /tmp/pnpm-store
+  CARGO_TERM_COLOR: always
 
 jobs:
-  # Runs queue one at a time, and the release step publishes nothing once main has moved on, so on a superseded run this job sets is-tip to false; gate dependent jobs on that output to skip them.
-  check-tip:
-    name: Check tip
+  plan:
+    name: Plan
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
+    timeout-minutes: 5
     outputs:
-      is-tip: ${{ steps.tip.outputs.is-tip }}
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
-      - name: Compare with the tip of main
-        id: tip
+      - uses: actions/checkout@v7
+
+      - name: Compare the Cargo.toml version with the release tags
+        id: plan
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
         run: |
-          set -eu
-          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          refs="$(git -c "http.$GITHUB_SERVER_URL/.extraheader=Authorization: Basic $auth" ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/heads/main)"
-          # ls-remote patterns are suffix matches, so this also lists refs/heads/*/refs/heads/main.
-          tip="$(printf '%s\n' "$refs" | awk -F'\t' '$2 == "refs/heads/main" { print $1 }')"
-          if [ -z "$tip" ]; then
-            echo "::error::Could not read the tip of main."
-            exit 1
-          fi
-          if [ "$tip" = "$SHA" ]; then
-            echo "is-tip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Skipping: $SHA is superseded by $tip, so this run releases nothing and repairs no earlier release."
-            echo "is-tip=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          metadata="$(cargo metadata --no-deps --format-version 1)"
+          tags="$(git ls-remote --tags --refs origin)"
+          CARGO_METADATA="$metadata" REMOTE_TAGS="$tags" node --input-type=module - <<'EOF'
+          import { appendFileSync } from "node:fs";
 
-  quality-checks:
-    needs: check-tip
-    if: needs.check-tip.outputs.is-tip == 'true'
-    uses: ./.forgejo/workflows/checks.yml
-    with:
-      release_gate: true
-    secrets: inherit
-
-  release:
-    name: Release
-    needs: [check-tip, quality-checks]
-    # A superseded run skips quality-checks, whose call still reports success with no verdict.
-    if: needs.check-tip.outputs.is-tip == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - name: Require the quality-check verdict
-        # checks.yml's qc-result fails the gate unless verified, so an empty verdict means this workflow and checks.yml are out of step. Fail instead of skipping, which would show green.
-        env:
-          VERIFIED: ${{ needs.quality-checks.outputs.verified }}
-        run: |
-          if [ "$VERIFIED" != true ]; then
-            echo "::error::checks.yml returned no quality-check verdict (verified='${VERIFIED}'); release.yml and checks.yml are out of step, so run j4k-align --fix"
-            exit 1
-          fi
-
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Use the job image's baked Node
-        shell: bash
-        env:
-          REQUIRED_NODE_VERSION_FILE: ".node-version"
-        run: |
-          set -eu
-          if [ -z "${BASH_VERSION:-}" ]; then
-            echo "::error::The baked Node check needs shell: bash on its step."
-            exit 1
-          fi
-          version="$(cat -- "$REQUIRED_NODE_VERSION_FILE")"
-          pin="$REQUIRED_NODE_VERSION_FILE"
-          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::$pin does not name an exact Node version (X.Y.Z)."
-            exit 1
-          fi
-          tool_dir="${RUNNER_TOOL_CACHE:-/opt/hostedtoolcache}/node/$version/x64"
-          if [ ! -f "$tool_dir.complete" ]; then
-            echo "::error::This job image does not bake Node $version. If $pin is outdated, run the generator named in this workflow's header with --path . --fix from the checkout root. To use Node $version, install it in the job image's tool cache first."
-            exit 1
-          fi
-          echo "$tool_dir/bin" >> "$GITHUB_PATH"
-          echo "node-version=$version" >> "$GITHUB_OUTPUT"
-          echo "Node $version is baked into this job image."
-
-      - name: Require the job image's baked pnpm
-        run: |
-          set -eu
-          probe="$(mktemp -d "$RUNNER_TEMP/baked-pnpm.XXXXXX")"
-          trap '[ -z "$probe" ] || rm -rf "$probe"' EXIT
-          # pnpm answers from the nearest package.json, so run it in an empty project: in the checkout, a packageManager pin there would be the answer instead of the image's own version.
-          printf '{"private":true}\n' > "$probe/package.json"
-          if ! command -v pnpm >/dev/null 2>&1; then
-            echo "::error::This job image has no pnpm. Install the pinned pnpm version in the job image before running this workflow."
-            exit 1
-          fi
-          pnpm_status=0
-          baked="$(cd "$probe" && pnpm --version 2>"$probe/pnpm.err")" || pnpm_status=$?
-          if [ "$pnpm_status" -ne 0 ] || [ -z "$baked" ]; then
-            echo "::error::pnpm --version failed in the job image: exit status $pnpm_status, stdout '$baked', stderr '$(cat "$probe/pnpm.err")'."
-            exit 1
-          fi
-          if ! node_path="$(command -v node)" || [ ! -x "$node_path" ]; then
-            echo "::error::Reading package.json in the checkout needs an executable node on PATH in the job image."
-            exit 1
-          fi
-          pin="$(node -e '
-            const fs = require("node:fs");
-            try {
-              const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
-              const pin = manifest?.packageManager;
-              console.log(typeof pin === "string" ? pin.replace(/[^A-Za-z0-9@.+_-]/gu, "?") : "");
-            } catch (error) {
-              fs.writeFileSync(process.argv[1], error instanceof SyntaxError
-                ? "package.json in the checkout is not valid JSON."
-                : "Cannot read package.json in the checkout (" + error.code + ").");
-              process.exitCode = 1;
+          function rootCargoRelease(metadata) {
+            const manifest = metadata.workspace_root + "/Cargo.toml";
+            const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
+            if (rootPackage === undefined) {
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              process.exit(1);
             }
-          ' "$probe/manifest.err" 2>/dev/null)" || {
-            reader_status=$?
-            if [ -f "$probe/manifest.err" ]; then
-              printf '::error::%s\n' "$(cat "$probe/manifest.err")"
-            else
-              echo "::error::The job image could not run the Node manifest reader (exit status $reader_status). Run node -e 0 in the same directory and job environment to check that Node starts."
-            fi
-            exit 1
+            const settings = rootPackage.metadata?.j4k;
+            if (settings !== undefined && (settings === null || typeof settings !== "object" || Array.isArray(settings))) {
+              console.error("::error::package.metadata.j4k must be a table.");
+              process.exit(1);
+            }
+            const platform = settings?.["release-platform"];
+            if (platform !== undefined && platform !== "linux-gnu") {
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu.");
+              process.exit(1);
+            }
+            return { rootPackage, platform: platform ?? "darwin" };
           }
-          if [ "$pin" = "pnpm@$baked" ]; then
-            echo "pnpm $baked in the image matches packageManager."
-          elif [ -z "$pin" ]; then
-            echo "::error::package.json in the checkout must set packageManager to a non-empty string matching the job image's pnpm: pnpm@$baked. To restore the pin, run the generator named in this workflow's header with --path . --fix from the checkout root."
-            exit 1
-          else
-            shown="$(printf '%s' "$pin" | cut -c1-80)"
-            case "$shown" in
-              *"?"*) shown="$shown (? marks an unsupported character)" ;;
-            esac
-            case "$pin" in
-              "pnpm@$baked+"*)
-                echo "::error::packageManager is $shown, which carries an integrity suffix this check does not accept. Remove the suffix so it reads pnpm@$baked, the job image's pnpm."
-                ;;
-              *)
-                echo "::error::packageManager is $shown but it must match the job image's pnpm: pnpm@$baked with no integrity suffix. For an outdated pin, run the generator named in this workflow's header with --path . --fix from the checkout root. To adopt a newer pnpm, install it in the job image first, then update the pin."
-                ;;
-            esac
-            exit 1
-          fi
 
-      - name: Resolve pnpm store path
-        id: pnpm-store
-        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+          const PLAIN_VERSION = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
 
-      - name: Restore pnpm store
-        # Not setup-node's `cache: pnpm`: the Forgejo runner's cache server lowercases keys and setup-node compares the matched key case-sensitively, so an exact hit never counts as one there and the store is uploaded again. actions/cache compares them case-insensitively.
-        id: pnpm-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ steps.pnpm-store.outputs.path }}
-          key: node-cache-${{ runner.os }}-${{ runner.arch }}-pnpm-${{ hashFiles('**/pnpm-lock.yaml') }}
-          # On a miss, restore the newest store saved for another lockfile, so install downloads only the packages this lockfile adds. A run that saves must restore only its exact key, or its saved entry would keep the other lockfile's packages.
-          restore-keys: node-cache-${{ runner.os }}-${{ runner.arch }}-pnpm-
-
-      - name: Configure registry auth
-        env:
-          PUBLISH_AUDIENCE: ${{ vars.NPM_PUBLISH_OSS_AUDIENCE }}
-          EXPECTED_OWNER: "j4k-oss"
-          EXPECTED_NAME: "worktree-add"
-          EXPECTED_REGISTRY: "https://code.j4k.dev/api/packages/j4k-oss/npm/"
-          NPM_READ_AUDIENCE: ${{ vars.NPM_READ_AUDIENCE }}
-        run: |
-          set -eu
-          if [ -z "${PUBLISH_AUDIENCE:-}" ]; then
-            echo "::error::NPM_PUBLISH_OSS_AUDIENCE variable is not set. It is the server-generated audience for the org npm-publisher-oss integration; reconcile it from j4k-cluster."
-            exit 1
-          fi
-          if [ -z "${NPM_READ_AUDIENCE:-}" ]; then
-            echo "::error::NPM_READ_AUDIENCE variable is not set. It is the server-generated audience for the org npm-reader integration; reconcile it from j4k-cluster."
-            exit 1
-          fi
-          # Fail with a clear message, not a raw curl error, when the OIDC request vars are absent (enable-openid-connect inactive).
-          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-            echo "::error::No Actions OIDC token on this run (enable-openid-connect inactive)."
-            exit 1
-          fi
-          # Mint the per-run write:package token for the publish. The step appends
-          # `&audience=` to Forgejo's placeholder-terminated request URL, and Forgejo returns
-          # {"value": "<jwt>"}; pnpm ignores env references in credentials it does
-          # not expand itself, so the token is written literally into the trusted
-          # user-level ~/.npmrc.
-          NODE_AUTH_TOKEN="$(
-            curl -fsSL \
-              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=${PUBLISH_AUDIENCE}" \
-              | sed -n 's/.*"value" *: *"\([^"]*\)".*/\1/p'
-          )"
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::error::Failed to obtain an Actions OIDC token for the npm publish."
-            exit 1
-          fi
-          # A curl-fetched token is not auto-masked like a secrets.* value; register it so no later step can print it.
-          echo "::add-mask::${NODE_AUTH_TOKEN}"
-          # The oss-publisher integration mints for every repository on its claim list and the token writes any package in the org, so assert that this run is the package it is about to publish before the token is used: a repository that is not j4k-oss/worktree-add, or a package.json that names another package or registry, must fail here, before anything is tagged or published.
-          OIDC_TOKEN="${NODE_AUTH_TOKEN}" node --input-type=module - <<'EOF'
-          import { readFileSync } from "node:fs";
-
-          const { OIDC_TOKEN, EXPECTED_OWNER, EXPECTED_NAME, EXPECTED_REGISTRY } = process.env;
-          const [, payload = ""] = OIDC_TOKEN.split(".");
-          const claims = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-          const manifest = JSON.parse(readFileSync("package.json", "utf8"));
-          const repositoryName = String(claims.repository).split("/")[1];
-          const expected = [
-            ["repository_owner claim", claims.repository_owner, EXPECTED_OWNER],
-            ["repository claim", claims.repository, EXPECTED_OWNER + "/" + EXPECTED_NAME],
-            ["package.json name", manifest.name, "@" + EXPECTED_OWNER + "/" + repositoryName],
-            ["package.json name", manifest.name, "@" + EXPECTED_OWNER + "/" + EXPECTED_NAME],
-            ["package.json publishConfig.registry", manifest.publishConfig?.registry, EXPECTED_REGISTRY],
-          ];
-          const mismatches = expected
-            .filter(([, actual, wanted]) => actual !== wanted)
-            .map(([label, actual, wanted]) => label + " is " + JSON.stringify(actual) + ", expected " + JSON.stringify(wanted));
-          if (mismatches.length > 0) {
-            console.error("::error::The Actions OIDC token does not name the package this run publishes: " + mismatches.join("; "));
+          function fail(message) {
+            console.error("::error::" + message);
             process.exit(1);
           }
-          EOF
-          echo "//code.j4k.dev/api/packages/j4k-oss/npm/:_authToken=${NODE_AUTH_TOKEN}" > ~/.npmrc
-          # The publish token identity (oss-publisher) cannot read the private @j4k
-          # registry, so a second npm-reader token authenticates the @j4k install
-          # line. This credential reads the entire private @j4k registry; it is
-          # masked, and the request vars are blanked below so no later step can
-          # re-mint — but the token itself stays in ~/.npmrc through the publish
-          # (accepted risk, the install runs --ignore-scripts; see
-          # https://code.j4k.dev/j4k/cluster/src/branch/main/docs/adr/0009-public-forge-npm-publish-auth.md).
-          NODE_AUTH_READ_TOKEN="$(
-            curl -fsSL \
-              -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" \
-              "${ACTIONS_ID_TOKEN_REQUEST_URL:-}&audience=${NPM_READ_AUDIENCE}" \
-              | sed -n 's/.*"value" *: *"\([^"]*\)".*/\1/p'
-          )"
-          if [ -z "${NODE_AUTH_READ_TOKEN:-}" ]; then
-            echo "::error::Failed to obtain an Actions OIDC token for the private registry install."
-            exit 1
-          fi
-          echo "::add-mask::${NODE_AUTH_READ_TOKEN}"
-          echo "//code.j4k.dev/api/packages/j4k/npm/:_authToken=${NODE_AUTH_READ_TOKEN}" >> ~/.npmrc
-          # Workflow-level enable-openid-connect exposes ACTIONS_ID_TOKEN_REQUEST_* to every step; blank them so no later step can mint another token.
-          printf 'ACTIONS_ID_TOKEN_REQUEST_URL=\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\n' >> "$GITHUB_ENV"
 
-      - name: Install dependencies
-        # Dependency install scripts must not run while an npm token is in ~/.npmrc: any dependency's install script could steal the publish token and publish packages with it, or the read token that reaches every package in the private registry; the package's own prepack, if it defines one, still runs when the release step publishes it.
-        run: pnpm install --frozen-lockfile --ignore-scripts
+          function required(name) {
+            const value = process.env[name];
+            if (value === undefined) {
+              fail(name + " is not set.");
+            }
+            return value;
+          }
 
-      - name: Release
-        id: release
-        env:
-          NPM_PUBLISH_REGISTRY: "https://code.j4k.dev/api/packages/j4k-oss/npm/"
-        shell: bash
-        run: |
-          node --input-type=module - <<'EOF'
-          import { spawnSync } from "node:child_process";
-          import { appendFileSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
-          import { tmpdir } from "node:os";
-          import path from "node:path";
-
-          const PLAIN_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/u;
-          const VERSION_LIKE_TAG = /^v[0-9]/u;
-          const HEADER = /^(\w+)(?:\([^)]*\))?(!)?: /u;
-          const BREAKING_FOOTER = /^BREAKING[ -]CHANGE:/mu;
-          const LEVELS = ["patch", "minor", "major"];
-          const TYPE_LEVELS = { feat: "minor", fix: "patch", perf: "patch" };
-
-          function parseTag(tag) {
-            const match = PLAIN_TAG.exec(tag);
-            return match === null ? undefined : match.slice(1).map(Number);
+          function parseVersion(text) {
+            const match = PLAIN_VERSION.exec(text);
+            return match === null ? undefined : match.slice(1).map(BigInt);
           }
 
           function compareVersions(left, right) {
@@ -316,255 +87,394 @@ jobs:
             return 0;
           }
 
-          function commitLevel(message) {
-            const header = HEADER.exec(message.split("\n")[0]);
-            if (BREAKING_FOOTER.test(message) || (header !== null && header[2] === "!")) {
-              return "major";
+          async function readRelease(tag) {
+            const url = required("GITHUB_SERVER_URL") + "/api/v1/repos/" + required("GITHUB_REPOSITORY") + "/releases/tags/" + tag;
+            try {
+              const response = await fetch(url, {
+                headers: { Accept: "application/json", Authorization: "Bearer " + required("GH_TOKEN") },
+                signal: AbortSignal.timeout(20_000),
+              });
+              return { status: response.status, body: response.status === 200 ? await response.json() : undefined };
+            } catch (error) {
+              fail("Could not read the release for " + tag + ": " + error.message);
             }
-            return header !== null && Object.hasOwn(TYPE_LEVELS, header[1]) ? TYPE_LEVELS[header[1]] : undefined;
           }
 
-          function planRelease(base, messages) {
-            let level;
-            let deciding = [];
-            for (const message of messages) {
-              const own = commitLevel(message);
-              if (own === undefined) {
-                continue;
-              }
-              if (level === undefined || LEVELS.indexOf(own) > LEVELS.indexOf(level)) {
-                level = own;
-                deciding = [];
-              }
-              if (own === level) {
-                deciding.push(message.split("\n")[0]);
-              }
-            }
-            if (level === undefined) {
-              return undefined;
-            }
-            if (base === undefined) {
-              return { version: "1.0.0", level, deciding };
-            }
-            const [major, minor, patch] = base;
-            const next = { major: [major + 1, 0, 0], minor: [major, minor + 1, 0], patch: [major, minor, patch + 1] }[level];
-            return { version: next.join("."), level, deciding };
+          const outputFile = required("GITHUB_OUTPUT");
+          const version = rootCargoRelease(JSON.parse(required("CARGO_METADATA"))).rootPackage.version;
+          const current = parseVersion(version);
+          if (current === undefined) {
+            fail("Cargo.toml version " + version + " is not a plain X.Y.Z version, the only kind the release publishes.");
           }
+
+          const prereleases = [];
+          let highest;
+          for (const line of required("REMOTE_TAGS").split("\n")) {
+            if (line === "") {
+              continue;
+            }
+            const ref = line.split("\t")[1];
+            if (ref === undefined) {
+              fail("git ls-remote printed a line without a ref: " + line);
+            }
+            if (!ref.startsWith("refs/tags/v")) {
+              continue;
+            }
+            const tag = ref.slice("refs/tags/".length);
+            const tagged = parseVersion(tag.slice(1));
+            if (tagged === undefined) {
+              const match = /^v([^-]+)-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u.exec(tag);
+              const core = match === null ? undefined : parseVersion(match[1]);
+              if (core === undefined || match[2].split(".").some((id) => /^0[0-9]+$/u.test(id))) {
+                fail("Tag " + tag + " is not a plain vX.Y.Z tag or a valid SemVer prerelease. Correct the tag name or move it outside the v* release namespace.");
+              }
+              prereleases.push({ tag, version: core });
+              continue;
+            }
+            if (highest === undefined || compareVersions(tagged, highest.version) > 0) {
+              highest = { tag, version: tagged };
+            }
+          }
+
+          const outstanding = prereleases
+            .filter((entry) => highest === undefined || compareVersions(entry.version, highest.version) > 0)
+            .sort((left, right) => compareVersions(right.version, left.version));
+          if (outstanding.length > 0) {
+            const minimum = outstanding[0].version.join(".");
+            const tags = outstanding.map((entry) => entry.tag).join(", ");
+            fail("No stable tag covers these prereleases: " + tags + ". " +
+              "If a stable release at v" + minimum + " or above was already published, restore its tag and rerun with Cargo.toml at the highest stable tag's version, or higher for a new release. " +
+              "Otherwise, temporarily move the listed tags outside the v* namespace, then run the release with Cargo.toml at " + minimum + " or above. Restore the prerelease tags once the stable release is published.");
+          }
+
+          const order = highest === undefined ? 1 : compareVersions(current, highest.version);
+          if (order < 0) {
+            fail("Cargo.toml version " + version + " is lower than the highest release tag " + highest.tag + ". Raise it above " + highest.tag.slice(1) + " to release.");
+          }
+          if (order === 0) {
+            const tag = "v" + version;
+            const release = await readRelease(tag);
+            if (release.status === 404) {
+              fail(tag + " is tagged but has no release. Publish a release for the tag, or raise the version in Cargo.toml above " + version + ".");
+            }
+            if (release.status !== 200) {
+              fail("Reading the release for " + tag + " answered HTTP " + release.status + ".");
+            }
+            if (release.body.draft !== false) {
+              fail(tag + " is tagged but its release is not published (draft: " + JSON.stringify(release.body.draft) + "). Publish it, or raise the version in Cargo.toml above " + version + ".");
+            }
+            console.log(tag + " is already released; nothing to release.");
+          } else {
+            console.log("Releasing v" + version + (highest === undefined ? ", the first release." : ", above " + highest.tag + "."));
+          }
+          appendFileSync(outputFile, "release=" + (order > 0) + "\nversion=" + version + "\n");
+          EOF
+
+  lint:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.forgejo/workflows/lint.yml
+
+  test:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    uses: ./.forgejo/workflows/test.yml
+
+  release:
+    name: Release
+    needs: [plan, lint, test]
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    # The image bakes every tool this job runs, so the job installs nothing:
+    # rustup and pip would fetch from external hosts on every run.
+    container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
+    timeout-minutes: 30
+    steps:
+      - name: Require the lint and test verdicts
+        # A workflow_call job reads success even when its inner job was skipped, so only verified='true' from both workflows counts.
+        env:
+          LINT_VERIFIED: ${{ needs.lint.outputs.verified }}
+          TEST_VERIFIED: ${{ needs.test.outputs.verified }}
+        run: |
+          if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
+            echo "::error::lint.yml and test.yml must both return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'); an empty verdict means release.yml and those workflows are out of step, so regenerate these workflows together"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+
+      - name: Restore cargo registry
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index/
+            /usr/local/cargo/registry/cache/
+            /usr/local/cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build and check the release binaries
+        id: build
+        run: |
+          node --input-type=module - <<'EOF'
+          import { spawnSync } from "node:child_process";
+          import { appendFileSync, readFileSync } from "node:fs";
+          import path from "node:path";
+
+          function rootCargoRelease(metadata) {
+            const manifest = metadata.workspace_root + "/Cargo.toml";
+            const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
+            if (rootPackage === undefined) {
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              process.exit(1);
+            }
+            const settings = rootPackage.metadata?.j4k;
+            if (settings !== undefined && (settings === null || typeof settings !== "object" || Array.isArray(settings))) {
+              console.error("::error::package.metadata.j4k must be a table.");
+              process.exit(1);
+            }
+            const platform = settings?.["release-platform"];
+            if (platform !== undefined && platform !== "linux-gnu") {
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu.");
+              process.exit(1);
+            }
+            return { rootPackage, platform: platform ?? "darwin" };
+          }
+
+          const MH_MAGIC_64 = 0xfeedfacf;
+          const CPU_TYPE_ARM64 = 0x0100000c;
+          const LC_CODE_SIGNATURE = 0x1d;
+          const CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0;
+          const CSMAGIC_CODEDIRECTORY = 0xfade0c02;
+          const CSSLOT_CODEDIRECTORY = 0;
+          const CS_ADHOC = 0x2;
 
           function fail(message) {
             console.error("::error::" + message);
             process.exit(1);
           }
 
-          // A first release reads the whole history, which can outgrow spawnSync's 1 MiB default and fail the run with ENOBUFS.
-          const MAX_OUTPUT_BYTES = 1024 * 1024 * 1024;
-
-          function run(command, args) {
-            const result = spawnSync(command, args, { encoding: "utf8", maxBuffer: MAX_OUTPUT_BYTES, stdio: ["ignore", "pipe", "pipe"] });
-            if (result.error !== undefined) {
-              fail("Could not run " + command + ": " + result.error.message);
+          function signatureProblem(bytes, offset, size) {
+            if (size < 12 || offset + size > bytes.length) {
+              return "has a code signature that lies outside the file";
             }
-            return result;
-          }
-
-          function git(...args) {
-            const result = run("git", args);
-            if (result.status !== 0) {
-              fail("git " + args.join(" ") + " failed: " + result.stderr.trim());
+            const blob = bytes.subarray(offset, offset + size);
+            if (blob.readUInt32BE(0) !== CSMAGIC_EMBEDDED_SIGNATURE) {
+              return "has a code signature that is not an embedded signature";
             }
-            return result.stdout;
-          }
-
-          function runLoud(command, args) {
-            const result = spawnSync(command, args, { stdio: "inherit" });
-            if (result.error !== undefined || result.status !== 0) {
-              fail(command + " " + args.join(" ") + " failed" + (result.error === undefined ? " with status " + result.status : ": " + result.error.message) + ".");
-            }
-          }
-
-          function packRelease() {
-            const directory = mkdtempSync(path.join(tmpdir(), "release-pack-"));
-            runLoud("npm", ["pack", "--pack-destination", directory]);
-            const tarballs = readdirSync(directory).filter((file) => file.endsWith(".tgz"));
-            if (tarballs.length !== 1) {
-              fail("npm pack produced " + tarballs.length + " tarballs in " + directory + " instead of one.");
-            }
-            return path.join(directory, tarballs[0]);
-          }
-
-          function checkPackedFile(script, tarball, outcome) {
-            const result = spawnSync(process.execPath, [script, tarball], { stdio: "inherit" });
-            if (result.error !== undefined || result.status !== 0) {
-              fail("The packed file failed " + script + " (output above), so " + outcome + ".");
-            }
-          }
-
-          function readVersions(registry, name) {
-            const result = run("npm", ["view", name, "versions", "--json", "--registry", registry]);
-            let body;
-            try {
-              body = JSON.parse(result.stdout);
-            } catch {
-              fail("Reading the versions of " + name + " from " + registry + " failed: " + (result.stderr.trim() || result.stdout.trim()));
-            }
-            if (result.status === 0) {
-              return typeof body === "string" ? [body] : body;
-            }
-            if (body.error?.code === "E404") {
-              return [];
-            }
-            fail("Reading the versions of " + name + " from " + registry + " failed: " + (body.error?.summary ?? result.stderr.trim()));
-          }
-
-          function tagHeadVersions() {
-            return git("tag", "--points-at", "HEAD").split("\n").filter((tag) => remoteTagObjects.has(tag) && checkoutTagCommit(tag) === head);
-          }
-
-          function checkoutTagCommit(tag) {
-            const object = run("git", ["rev-parse", "--verify", "--quiet", "refs/tags/" + tag]);
-            const commit = run("git", ["rev-parse", "--verify", "--quiet", "refs/tags/" + tag + "^{commit}"]);
-            if (object.status !== 0 || commit.status !== 0) {
-              fail("Tag " + tag + " is on the remote but not in this checkout, so the checkout is incomplete.");
-            }
-            if (object.stdout.trim() !== remoteTagObjects.get(tag)) {
-              fail("Tag " + tag + " has moved on the remote since this checkout, so rerun the release.");
-            }
-            return commit.stdout.trim();
-          }
-
-          const registry = process.env.NPM_PUBLISH_REGISTRY ?? "";
-          const packedFileCheck = process.env.PACKED_FILE_CHECK ?? "";
-          const name = registry === "" ? undefined : JSON.parse(readFileSync("package.json", "utf8")).name;
-          const head = git("rev-parse", "HEAD").trim();
-
-          function readTip() {
-            const tipLine = git("ls-remote", "origin", "refs/heads/main").split("\n").map((line) => line.split("\t")).find(([, ref]) => ref === "refs/heads/main");
-            if (tipLine === undefined) {
-              fail("Could not read the tip of main.");
-            }
-            return tipLine[0];
-          }
-
-          function readRemoteTags() {
-            const objects = new Map();
-            for (const line of git("ls-remote", "--tags", "--refs", "origin", "refs/tags/v*").split("\n")) {
-              const [object, ref] = line.split("\t");
-              if (ref === undefined) {
+            const count = blob.readUInt32BE(8);
+            for (let index = 0; index < count; index += 1) {
+              const entry = 12 + index * 8;
+              if (entry + 8 > blob.length) {
+                return "has a truncated code signature index";
+              }
+              if (blob.readUInt32BE(entry) !== CSSLOT_CODEDIRECTORY) {
                 continue;
               }
-              const tag = ref.slice("refs/tags/".length);
-              if (PLAIN_TAG.test(tag)) {
-                objects.set(tag, object);
-              } else if (VERSION_LIKE_TAG.test(tag)) {
-                fail("Tag " + tag + " is not a plain vX.Y.Z tag. The release reads every version-like tag, so rename or delete it.");
+              const directory = blob.readUInt32BE(entry + 4);
+              if (directory + 16 > blob.length || blob.readUInt32BE(directory) !== CSMAGIC_CODEDIRECTORY) {
+                return "has a malformed code directory";
+              }
+              return (blob.readUInt32BE(directory + 12) & CS_ADHOC) === 0 ? "has a code signature that is not ad-hoc" : undefined;
+            }
+            return "has a code signature without a code directory";
+          }
+
+          function machOProblem(bytes) {
+            if (bytes.length < 32 || bytes.readUInt32LE(0) !== MH_MAGIC_64) {
+              return "is not a 64-bit Mach-O file";
+            }
+            if (bytes.readUInt32LE(4) !== CPU_TYPE_ARM64) {
+              return "is not built for arm64";
+            }
+            let offset = 32;
+            for (let index = 0, count = bytes.readUInt32LE(16); index < count; index += 1) {
+              if (offset + 8 > bytes.length) {
+                return "has a truncated load command table";
+              }
+              const command = bytes.readUInt32LE(offset);
+              const size = bytes.readUInt32LE(offset + 4);
+              if (command === LC_CODE_SIGNATURE) {
+                if (size < 16 || offset + 16 > bytes.length) {
+                  return "has a malformed code signature load command";
+                }
+                return signatureProblem(bytes, bytes.readUInt32LE(offset + 8), bytes.readUInt32LE(offset + 12));
+              }
+              if (size < 8) {
+                return "has a malformed load command";
+              }
+              offset += size;
+            }
+            return "has no embedded code signature (LC_CODE_SIGNATURE)";
+          }
+
+          function elfProblem(bytes, machine, interpreter) {
+            if (bytes.length < 64 || bytes.readUInt32BE(0) !== 0x7f454c46 || bytes[4] !== 2 || bytes[5] !== 1) {
+              return "is not a little-endian 64-bit ELF file";
+            }
+            if (![2, 3].includes(bytes.readUInt16LE(16))) {
+              return "is not an ELF executable";
+            }
+            const actualMachine = bytes.readUInt16LE(18);
+            if (actualMachine !== machine) {
+              return "has ELF machine " + actualMachine + ", expected " + machine;
+            }
+            const table = Number(bytes.readBigUInt64LE(32));
+            const size = bytes.readUInt16LE(54);
+            const count = bytes.readUInt16LE(56);
+            if (size < 56 || table + size * count > bytes.length) {
+              return "has an invalid ELF program header table";
+            }
+            for (let index = 0; index < count; index += 1) {
+              const header = table + size * index;
+              if (bytes.readUInt32LE(header) === 3) {
+                const offset = Number(bytes.readBigUInt64LE(header + 8));
+                const length = Number(bytes.readBigUInt64LE(header + 32));
+                if (offset + length > bytes.length || bytes.toString("latin1", offset, offset + length) !== interpreter + "\0") {
+                  return "does not use the GNU interpreter " + interpreter;
+                }
+                return undefined;
               }
             }
-            return objects;
+            return "has no ELF interpreter";
           }
 
-          const tip = readTip();
-          if (tip !== head) {
-            console.log("::notice::Skipping: " + head + " is superseded by " + tip + ", so this run releases nothing and repairs no earlier release.");
-            process.exit(0);
+          const outputFile = process.env.GITHUB_OUTPUT;
+          if (outputFile === undefined) {
+            fail("GITHUB_OUTPUT is not set.");
+          }
+          const metadataRun = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "inherit"],
+          });
+          if (metadataRun.error !== undefined || metadataRun.status !== 0) {
+            fail("cargo metadata failed" + (metadataRun.error === undefined ? "." : ": " + metadataRun.error.message));
+          }
+          const metadata = JSON.parse(metadataRun.stdout);
+          const { rootPackage, platform } = rootCargoRelease(metadata);
+          const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
+          if (binaries.length === 0) {
+            fail("The root package " + rootPackage.name + " has no binary target.");
           }
 
-          const remoteTagObjects = readRemoteTags();
-          const remoteTags = [...remoteTagObjects.keys()].sort((left, right) => compareVersions(parseTag(left), parseTag(right)));
-          const highest = remoteTags.at(-1);
-
-          if (highest !== undefined) {
-            const ancestry = run("git", ["merge-base", "--is-ancestor", checkoutTagCommit(highest), "HEAD"]);
-            if (ancestry.status === 1) {
-              fail("The highest release tag " + highest + " is not an ancestor of " + head + ", so the next version cannot be computed from it. Either main was rewritten or the tag sits on the wrong commit; first find the commit that was released as " + highest + " (the run that tagged it, or the package it published). If main was rewritten, restore a main that contains that commit. If the tag is misplaced, move it to the released commit with 'git tag -f -s -m \"<reason>\" " + highest + " <released-commit>' and 'git push --force origin " + highest + "'.");
-            }
-            if (ancestry.status !== 0) {
-              fail("git merge-base failed: " + ancestry.stderr.trim());
-            }
-          }
-
-          const published = registry === "" ? [] : readVersions(registry, name);
-          const plainPublished = published.filter((listed) => parseTag("v" + listed) !== undefined).sort((left, right) => compareVersions(parseTag("v" + left), parseTag("v" + right)));
-
-          function emitOutput(key, value) {
-            const output = process.env.GITHUB_OUTPUT;
-            if (output === undefined) {
-              fail("GITHUB_OUTPUT is not set, so the released version cannot be written to the step output.");
-            }
-            appendFileSync(output, key + "=" + value + "\n");
-          }
-
-          let version;
-          const tagged = tagHeadVersions();
-          if (tagged.length > 1) {
-            fail("HEAD carries more than one release tag (" + tagged.join(", ") + "), so the released version is ambiguous.");
-          }
-          if (tagged.length === 1) {
-            version = tagged[0].slice(1);
-            if (tagged[0] !== highest) {
-              fail("HEAD carries " + tagged[0] + " but the remote's highest release tag is " + highest + ", so " + tagged[0] + " is not the newest release. Delete " + tagged[0] + " from the remote, or move it to the commit it was released from.");
-            }
-            console.log("Release tag " + tagged[0] + " is already at HEAD; computing and tagging nothing.");
-            emitOutput("version", version);
-            if (registry !== "" && published.includes(version)) {
-              console.log(name + "@" + version + " is already published; nothing to do.");
-              process.exit(0);
-            }
-          } else {
-            if (registry !== "" && highest !== undefined && !published.includes(highest.slice(1))) {
-              fail(highest + " is tagged but " + name + "@" + highest.slice(1) + " is not on " + registry + ", so its publish never finished and a later commit cannot release above it. Delete the tag with 'git push origin :refs/tags/" + highest + "' and rerun this run, which releases this commit under the version computed from the tag below it.");
-            }
-            const base = highest === undefined ? undefined : parseTag(highest);
-            const range = highest === undefined ? "HEAD" : "refs/tags/" + highest + "..HEAD";
-            const messages = git("log", "--format=%B%x00", range).split("\0").map((message) => message.trim()).filter((message) => message !== "");
-            const release = planRelease(base, messages);
-            if (release === undefined) {
-              console.log("No commit since " + (highest ?? "the start of history") + " releases anything; nothing to release.");
-              process.exit(0);
-            }
-            if (highest === undefined && registry !== "") {
-              if (plainPublished.length > 0) {
-                fail(name + " has " + plainPublished.length + " plain version(s) on " + registry + " but the remote has no v* tag. Tag the commit that published " + plainPublished.at(-1) + " as v" + plainPublished.at(-1) + " before releasing.");
+          const targets = {
+            "darwin": [
+              {
+                "triple": "aarch64-apple-darwin"
               }
+            ],
+            "linux-gnu": [
+              {
+                "triple": "x86_64-unknown-linux-gnu",
+                "machine": 62,
+                "interpreter": "/lib64/ld-linux-x86-64.so.2"
+              },
+              {
+                "triple": "aarch64-unknown-linux-gnu",
+                "machine": 183,
+                "interpreter": "/lib/ld-linux-aarch64.so.1",
+                "linker": "aarch64-linux-gnu-gcc"
+              }
+            ]
+          }[platform];
+          for (const { triple, machine, interpreter, linker } of targets) {
+            const args = [platform === "darwin" ? "zigbuild" : "build", "--release", "--locked", "--target", triple];
+            const build = spawnSync("cargo", args, {
+              stdio: "inherit",
+              env: linker !== undefined ? {
+                ...process.env,
+                ["CARGO_TARGET_" + triple.toUpperCase().replaceAll("-", "_") + "_LINKER"]: linker,
+                ["CC_" + triple.replaceAll("-", "_")]: linker,
+              } : process.env,
+            });
+            if (build.error !== undefined || build.status !== 0) {
+              fail("cargo " + args.join(" ") + " failed" + (build.error === undefined ? "." : ": " + build.error.message));
             }
-            version = release.version;
-            const stray = highest === undefined ? [] : plainPublished.filter((listed) => compareVersions(parseTag("v" + listed), parseTag(highest)) > 0);
-            if (stray.length > 0) {
-              const several = stray.length > 1;
-              const listed = stray.map((listedVersion) => name + "@" + listedVersion).join(", ");
-              fail(listed + (several ? " are" : " is") + " on " + registry + " above the highest release tag " + highest + ", from " + (several ? "commits" : "a commit") + " no tag marks, so releasing v" + version + " would claim or skip a version another commit published. Tag the commit that published " + stray.at(-1) + " as v" + stray.at(-1) + (several ? " (or remove all " + stray.length + " from the registry)" : " (or remove it from the registry)") + ", then rerun this release.");
-            }
-            console.log("Releasing " + version + ", a " + release.level + " release above " + (highest ?? "no earlier release") + " set by:");
-            for (const header of release.deciding) {
-              console.log("  " + header);
+            for (const name of binaries) {
+              const file = path.join(metadata.target_directory, triple, "release", name);
+              const bytes = readFileSync(file);
+              const problem = platform === "darwin" ? machOProblem(bytes) : elfProblem(bytes, machine, interpreter);
+              if (problem !== undefined) {
+                fail(file + " " + problem + ".");
+              }
+              console.log("Verified " + file + " for " + triple + ".");
             }
           }
-
-          let tarball;
-          if (registry !== "") {
-            runLoud("npm", ["version", version, "--no-git-tag-version", "--allow-same-version"]);
-            tarball = packRelease();
-            if (packedFileCheck !== "") {
-              checkPackedFile(packedFileCheck, tarball, tagged.length === 0 ? "nothing was tagged or published" : tagged[0] + " stays tagged and unpublished");
-            }
-          }
-          if (tagged.length === 0) {
-            const tag = "v" + version;
-            const latestTip = readTip();
-            if (latestTip !== head) {
-              console.log("::notice::Skipping: " + head + " is superseded by " + latestTip + ", so this run releases nothing and repairs no earlier release.");
-              process.exit(0);
-            }
-            const latestTags = readRemoteTags();
-            const changed = [...new Set([...remoteTagObjects.keys(), ...latestTags.keys()])].filter((existing) => remoteTagObjects.get(existing) !== latestTags.get(existing));
-            if (changed.length > 0) {
-              fail("The remote release tags changed while this run computed " + tag + " (" + changed.join(", ") + "), so tagging could place a lower or moved tag. Rerun the release.");
-            }
-            git("tag", tag, head);
-            git("push", "--dry-run", "origin", "refs/tags/" + tag);
-            git("push", "origin", "refs/tags/" + tag);
-            emitOutput("version", version);
-          }
-          if (registry !== "") {
-            runLoud("npm", ["publish", tarball, "--registry", registry]);
-          }
+          appendFileSync(outputFile, "target_directory=" + metadata.target_directory + "\ntargets=" + targets.map(({ triple }) => triple).join(" ") + "\nbinaries=" + binaries.join(" ") + "\n");
           EOF
+
+      - name: Archive the binaries
+        id: archive
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          TARGET_DIRECTORY: ${{ steps.build.outputs.target_directory }}
+          TARGETS: ${{ steps.build.outputs.targets }}
+          BINARIES: ${{ steps.build.outputs.binaries }}
+        run: |
+          set -euo pipefail
+          assets="$(mktemp -d)"
+          repo="${GITHUB_REPOSITORY#*/}"
+          read -r -a binaries <<< "$BINARIES"
+          read -r -a targets <<< "$TARGETS"
+          for target in "${targets[@]}"; do
+            stem="$repo-$target"
+            if [[ "$target" == aarch64-apple-darwin ]]; then
+              stem="$repo-$VERSION-$target"
+            fi
+            archive="$stem.tar.gz"
+            tar -czf "$assets/$archive" -C "$TARGET_DIRECTORY/$target/release" -- "${binaries[@]}"
+            if [[ "$target" != aarch64-apple-darwin ]]; then
+              digest="$(sha256sum < "$assets/$archive")"
+              printf '%s  ./%s/%s\n' "${digest%% *}" "$stem" "$archive" >> "$assets/sha256sums.txt"
+            fi
+          done
+          echo "directory=$assets" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          ASSETS: ${{ steps.archive.outputs.directory }}
+        run: |
+          set -euo pipefail
+          api="$GITHUB_SERVER_URL/api/v1/repos/$GITHUB_REPOSITORY/releases"
+          tag="v$VERSION"
+          body="$(mktemp)"
+          request() {
+            curl -sS --max-time 300 -o "$body" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$@"
+          }
+          refuse() {
+            echo "::error::$1 answered HTTP $2: $(head -c 2000 "$body")"
+            exit 1
+          }
+          status="$(request "$api/tags/$tag")"
+          case "$status" in
+            404) ;;
+            200)
+              # A draft creates no tag, so a draft for this tag is left by an earlier failed run. A published release is never deleted.
+              if ! jq -e '.draft == true' "$body" > /dev/null; then
+                echo "::error::$tag already has a published release, which the plan job should have found."
+                exit 1
+              fi
+              stale="$(jq -er '.id' "$body")"
+              status="$(request -X DELETE "$api/$stale")"
+              [ "$status" = 204 ] || refuse "Deleting the stale draft release $stale for $tag" "$status"
+              echo "Deleted the stale draft release $stale for $tag."
+              ;;
+            *) refuse "Reading the release for $tag" "$status" ;;
+          esac
+          payload="$(jq -n --arg tag "$tag" --arg sha "$SHA" '{tag_name: $tag, target_commitish: $sha, name: $tag, draft: true}')"
+          status="$(request -X POST -H 'Content-Type: application/json' --data "$payload" "$api")"
+          [ "$status" = 201 ] || refuse "Creating the draft release for $tag" "$status"
+          id="$(jq -er '.id' "$body")"
+          for asset in "$ASSETS"/*; do
+            name="${asset##*/}"
+            status="$(request -X POST -F "attachment=@$asset" "$api/$id/assets?name=$name")"
+            [ "$status" = 201 ] || refuse "Uploading $name" "$status"
+          done
+          # Publishing creates the tag at target_commitish.
+          status="$(request -X PATCH -H 'Content-Type: application/json' --data '{"draft":false}' "$api/$id")"
+          [ "$status" = 200 ] || refuse "Publishing the release for $tag" "$status"
+          echo "Published $tag at $SHA."

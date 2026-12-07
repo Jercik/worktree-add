@@ -1,0 +1,73 @@
+---
+# Generated file. Edit the source template instead.
+name: Test
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_call:
+    outputs:
+      verified:
+        description: "'true' when cargo test ran and passed."
+        value: ${{ jobs.test.outputs.verified }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: cargo test
+    # Fork and AGit PRs skip this job, and Forgejo counts the skip as a pass;
+    # commit-msg.yml's same-repo-pr job fails them instead. When a trusted
+    # user reopens one whose poster lacks Actions trust, Forgejo runs this base
+    # copy unapproved against the PR head. AGit flow 1 reuses this repo's identity;
+    # toJSON rejects a missing, null, '' or '0' flow that a bare == 0 would admit.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      toJSON(github.event.pull_request.flow) == '0')
+    runs-on: ubuntu-latest
+    # The image bakes the Rust toolchain, so the job runs cargo with no setup
+    # step: dtolnay/rust-toolchain and `rustup toolchain install` fetch the
+    # channel manifest from static.rust-lang.org even when the toolchain is
+    # installed.
+    container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
+    outputs:
+      verified: ${{ steps.verdict.outputs.verified }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Restore cargo registry
+        id: cargo-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index/
+            /usr/local/cargo/registry/cache/
+            /usr/local/cargo/git/db/
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Fetch dependencies
+        # Fetches every locked package, not just the ones this job builds, so each job sharing the key saves the same registry.
+        run: cargo fetch --locked
+
+      - name: Run tests
+        run: cargo test --all --locked
+
+      - name: Record the verdict
+        id: verdict
+        # A workflow_call job reads success even when this job was skipped, so the release requires this output instead.
+        run: echo "verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save cargo registry
+        # Last step, so it saves only after the whole job succeeded.
+        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            /usr/local/cargo/registry/index/
+            /usr/local/cargo/registry/cache/
+            /usr/local/cargo/git/db/
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
