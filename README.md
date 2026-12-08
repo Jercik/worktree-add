@@ -6,15 +6,24 @@ Create a Git worktree for a branch, copy useful local files, install dependencie
 
 ## Install
 
-On Apple Silicon Macs, download the archive ending in `aarch64-apple-darwin.tar.gz` from the [latest release](https://code.j4k.dev/j4k-oss/worktree-add/releases/latest). Extract `worktree-add` to a directory on your `PATH`.
+If you installed an earlier version with npm or pnpm, remove it with the same package manager before switching. For example, run `npm uninstall -g @j4k-oss/worktree-add` for the scoped npm package. Version 3 and later run as a native executable; replace any `npx` invocation with `worktree-add`.
+
+On an Apple Silicon Mac running macOS 15 (Sequoia) or later, install with Homebrew:
+
+```sh
+brew tap j4k-oss/tools https://code.j4k.dev/j4k-oss/homebrew-tools.git
+brew trust --formula j4k-oss/tools/worktree-add
+brew install j4k-oss/tools/worktree-add
+worktree-add --version
+```
+
+On the same Macs without Homebrew, download the archive ending in `aarch64-apple-darwin.tar.gz` from the [latest release](https://code.j4k.dev/j4k-oss/worktree-add/releases/latest). Extract `worktree-add` to a directory on your `PATH`.
 
 To build from source instead, run this from a checkout of the release you want:
 
 ```sh
 cargo install --locked --path .
 ```
-
-If you installed an earlier version with npm or pnpm, remove it with the same package manager before switching. For example, run `npm uninstall -g @j4k-oss/worktree-add` for the scoped npm package. Version 3 and later run as a native executable; replace any `npx` invocation with `worktree-add`.
 
 From inside the repository where you want a worktree:
 
@@ -140,6 +149,10 @@ function worktree-add
     env WORKTREE_ADD_APP=ghostty,code worktree-add $argv
 end
 ```
+
+## After a stable release
+
+Once the Apple Silicon archive is published, follow the [tap’s update instructions](https://code.j4k.dev/j4k-oss/homebrew-tools#update-the-formula) to submit its versioned URL and SHA-256 together for review in a tap pull request.
 
 ## License
 
