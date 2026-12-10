@@ -4,7 +4,6 @@ name: Build
 
 on:
   pull_request:
-    branches: ["main"]
 
 env:
   CARGO_TERM_COLOR: always
@@ -57,11 +56,18 @@ jobs:
               process.exit(1);
             }
             const platform = settings?.["release-platform"];
-            if (platform !== undefined && platform !== "linux-gnu") {
-              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu.");
+            let platforms;
+            if (platform === undefined) {
+              platforms = ["darwin"];
+            } else if (platform === "linux-gnu") {
+              platforms = ["linux-gnu"];
+            } else if (Array.isArray(platform) && platform.length === 2 && platform.includes("darwin") && platform.includes("linux-gnu")) {
+              platforms = ["darwin", "linux-gnu"];
+            } else {
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu or [\"darwin\", \"linux-gnu\"].");
               process.exit(1);
             }
-            return { rootPackage, platform: platform ?? "darwin" };
+            return { rootPackage, platforms };
           }
 
           const MH_MAGIC_64 = 0xfeedfacf;
@@ -174,13 +180,13 @@ jobs:
             fail("cargo metadata failed" + (metadataRun.error === undefined ? "." : ": " + metadataRun.error.message));
           }
           const metadata = JSON.parse(metadataRun.stdout);
-          const { rootPackage, platform } = rootCargoRelease(metadata);
+          const { rootPackage, platforms } = rootCargoRelease(metadata);
           const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
           if (binaries.length === 0) {
             fail("The root package " + rootPackage.name + " has no binary target.");
           }
 
-          const targets = {
+          const platformTargets = {
             "darwin": [
               {
                 "triple": "aarch64-apple-darwin"
@@ -199,8 +205,9 @@ jobs:
                 "linker": "aarch64-linux-gnu-gcc"
               }
             ]
-          }[platform];
-          for (const { triple, machine, interpreter, linker } of targets) {
+          };
+          const targets = platforms.flatMap((platform) => platformTargets[platform].map((target) => ({ platform, ...target })));
+          for (const { platform, triple, machine, interpreter, linker } of targets) {
             const args = [platform === "darwin" ? "zigbuild" : "build", "--release", "--locked", "--target", triple];
             const build = spawnSync("cargo", args, {
               stdio: "inherit",
