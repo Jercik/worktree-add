@@ -1,6 +1,6 @@
 [package]
 name = "worktree-add"
-version = "3.0.1"
+version = "3.1.0"
 edition = "2024"
 rust-version = "1.90.0"
 description = "Create a Git worktree with local files and project dependencies"
@@ -8,6 +8,9 @@ license = "MIT"
 repository = "https://code.j4k.dev/j4k-oss/worktree-add"
 readme = "README.md"
 publish = false
+
+[package.metadata.j4k]
+release-platform = ["darwin", "linux-gnu"]
 
 [dependencies]
 anyhow = "1"
