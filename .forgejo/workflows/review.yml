@@ -10,17 +10,10 @@
 # wrapper takes a labeled skip branch internally (real pass + explicit "fork PR
 # — not reviewed" comment).
 #
-# The dispatch arm is restricted to `refs/heads/main`, but read that as
-# hygiene, not as a boundary: Forgejo resolves a dispatch ref through
-# `ExpandRef`, which accepts any branch, tag, or raw commit — including commits
-# no ref points at — applies no default-branch or protected-branch policy, and
-# reads the workflow from that revision, so this condition runs only when the
-# dispatcher picked a revision containing it. Secrets are attached to the task
-# before the runner evaluates any job `if:`, so the condition gates step
-# execution, not secret distribution. What bounds the capability token is who
-# holds Actions-unit write; bounding it here needs a ref-scoped credential the
-# forge does not yet offer, so treat this arm as trusted-caller-only by
-# convention.
+# Grant Actions write access only to people you trust with the capability
+# token (`REVIEW_CAPABILITY_TOKEN`). The job's `if:` cannot protect that
+# secret: Forgejo reads the workflow from the selected revision, so anyone
+# with Actions write access can dispatch a copy without the `main` check.
 #
 # The `if:` is an event allowlist rather than a dispatch negation so a trigger
 # added later fails closed, and it costs no check semantics: a skipped dispatch
@@ -28,13 +21,10 @@
 # check anyway — Forgejo writes commit statuses only for push and
 # pull-request-family events.
 #
-# The concurrency group isolates an unmodified off-main dispatch — Forgejo
-# parses this block from the dispatcher's revision too, so an edited copy can
-# still name the pull request's group, which is another reason to treat this
-# arm as trusted-caller-only. It is worth having because Forgejo resolves the
-# group and kills its predecessor at run creation, before any job `if:`, so a
-# dispatch destined to be skipped would otherwise cancel a live pull-request
-# review and leave the PR with none.
+# Off-main dispatches need a separate concurrency group from PR reviews.
+# Forgejo cancels the previous run in the group before checking the job's
+# `if:`, so even a skipped dispatch could otherwise cancel a live review.
+# An edited workflow can still name the PR's group.
 #
 # A permitted main dispatch stays in the pull request's own group deliberately
 # — a manually dispatched review should supersede any live review pass for the
@@ -91,7 +81,7 @@ jobs:
     name: Review
     steps:
       - name: Run review wrapper
-        uses: https://code.j4k.dev/j4k-oss/review-wrapper@5dad13cab9ac788aef2c135ed935f20b3cdd127a
+        uses: https://code.j4k.dev/j4k-oss/review-wrapper@6206ffb7c8cad4168998d0e572919813596c941e
         # Pinned origin: the wrapper withholds the capability token unless
         # REVIEW_SERVICE_URL's own origin matches it exactly.
         with:
