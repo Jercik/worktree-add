@@ -81,7 +81,7 @@ jobs:
     name: Review
     steps:
       - name: Run review wrapper
-        uses: https://code.j4k.dev/j4k-oss/review-wrapper@6206ffb7c8cad4168998d0e572919813596c941e
+        uses: https://code.j4k.dev/j4k-oss/review-wrapper@ce0deee57c2e3660d36af8daa45d51c40dc59f93
         # Pinned origin: the wrapper withholds the capability token unless
         # REVIEW_SERVICE_URL's own origin matches it exactly.
         with:
