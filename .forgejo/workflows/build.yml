@@ -7,6 +7,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  RUSTC: "rustc"
 
 jobs:
   build:
@@ -20,8 +23,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository &&
       toJSON(github.event.pull_request.flow) == '0'
     runs-on: ubuntu-latest
-    # The image bakes every tool this job runs, so the job installs nothing:
-    # rustup and pip would fetch from external hosts on every run.
+    # Installing tools with rustup or pip would make each run depend on external hosts.
     container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
     timeout-minutes: 30
     steps:
@@ -36,6 +38,21 @@ jobs:
             /usr/local/cargo/git/db/
           key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
 
+      - name: Verify Rust compiler and Cargo
+        run: |
+          set -eu
+          rust_version_error() {
+            printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need them baked into the image.\n' "1.99.1" "$1" >&2
+            exit 1
+          }
+          compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
+          release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
+          [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
+          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
+          case "$cargo_version" in
+            "cargo 1.99.1 "*) ;;
+            *) rust_version_error "got $cargo_version" ;;
+          esac
       - name: Build and check the release binaries
         run: |
           node --input-type=module - <<'EOF'
@@ -67,7 +84,12 @@ jobs:
               console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu or [\"darwin\", \"linux-gnu\"].");
               process.exit(1);
             }
-            return { rootPackage, platforms };
+            const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
+            if (binaries.length === 0) {
+              console.error("::error::The root package " + rootPackage.name + " has no binary target.");
+              process.exit(1);
+            }
+            return { rootPackage, platforms, binaries };
           }
 
           const MH_MAGIC_64 = 0xfeedfacf;
@@ -180,11 +202,7 @@ jobs:
             fail("cargo metadata failed" + (metadataRun.error === undefined ? "." : ": " + metadataRun.error.message));
           }
           const metadata = JSON.parse(metadataRun.stdout);
-          const { rootPackage, platforms } = rootCargoRelease(metadata);
-          const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
-          if (binaries.length === 0) {
-            fail("The root package " + rootPackage.name + " has no binary target.");
-          }
+          const { rootPackage, platforms, binaries } = rootCargoRelease(metadata);
 
           const platformTargets = {
             "darwin": [
