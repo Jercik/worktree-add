@@ -14,6 +14,9 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_AUTO_INSTALL: "0"
+  RUSTUP_TOOLCHAIN: "1.99.1"
+  RUSTC: "rustc"
 
 jobs:
   test:
@@ -28,15 +31,41 @@ jobs:
       (github.event.pull_request.head.repo.full_name == github.repository &&
       toJSON(github.event.pull_request.flow) == '0')
     runs-on: ubuntu-latest
-    # The image bakes the Rust toolchain, so the job runs cargo with no setup
-    # step: dtolnay/rust-toolchain and `rustup toolchain install` fetch the
-    # channel manifest from static.rust-lang.org even when the toolchain is
-    # installed.
+    # dtolnay/rust-toolchain and `rustup toolchain install` would need static.rust-lang.org
+    # for the channel manifest even with Rust already installed in the image.
     container: code.j4k.dev/j4k-oss/node-rust:26-bookworm
     outputs:
       verified: ${{ steps.verdict.outputs.verified }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Verify Rust toolchain
+        run: |
+          set -eu
+          rust_version_error() {
+            printf 'Expected the Rust %s toolchain with clippy and rustfmt; got %s. Check PATH and install the matching components.\n' "1.99.1" "$1" >&2
+            exit 1
+          }
+          compiler=$(rustc -vV)
+          release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
+          revision=$(printf '%s\n' "$compiler" | sed -n 's/^commit-hash: \([0-9a-f]\{10\}\)[0-9a-f]\{30\}$/\1/p')
+          [ "$release" = "1.99.1" ] && [ -n "$revision" ] || rust_version_error "$compiler"
+          cargo_version=$(cargo -V)
+          case "$cargo_version" in
+            "cargo 1.99.1 "*) ;;
+            *) rust_version_error "$cargo_version" ;;
+          esac
+          # Cargo subcommands can come from another installation on PATH.
+          clippy=$(cargo clippy -V)
+          formatter=$(cargo fmt --version)
+          case "$clippy" in
+            "clippy "*" ($revision "*) ;;
+            *) rust_version_error "$clippy" ;;
+          esac
+          case "$formatter" in
+            "rustfmt "*" ($revision "*) ;;
+            *) rust_version_error "$formatter" ;;
+          esac
 
       - name: Restore cargo registry
         id: cargo-cache
@@ -49,19 +78,17 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Fetch dependencies
-        # Fetches every locked package, not just the ones this job builds, so each job sharing the key saves the same registry.
         run: cargo fetch --locked
 
       - name: Run tests
-        run: cargo test --all --locked
+        run: cargo test --workspace --locked
 
       - name: Record the verdict
         id: verdict
-        # A workflow_call job reads success even when this job was skipped, so the release requires this output instead.
+        # Forgejo can report success for a workflow_call even when this job was skipped.
         run: echo "verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Save cargo registry
-        # Last step, so it saves only after the whole job succeeded.
         if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
