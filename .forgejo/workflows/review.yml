@@ -34,9 +34,9 @@
 # stacked pull request, whose ref is its own base branch, away from that main
 # dispatch.
 #
-# That read-then-create step also makes `cancel-in-progress` safe: the wrapper
-# keeps no state between passes, so a later pass creates only the comments a
-# cancelled one left missing.
+# A later run can fill in missing comments, but only the original event run's
+# first attempt can create follow-up issues. If it is cancelled, a successor
+# can confirm an existing issue or leave the finding on the PR.
 #
 # The group embeds the dispatch input verbatim, so only the canonical integer
 # form names the pull request's group — `007` keys `review-007`, which does not
@@ -81,7 +81,7 @@ jobs:
     name: Review
     steps:
       - name: Run review wrapper
-        uses: https://code.j4k.dev/j4k-oss/review-wrapper@ce0deee57c2e3660d36af8daa45d51c40dc59f93
+        uses: https://code.j4k.dev/j4k-oss/review-wrapper@aa68d86ec7a5969f9051d552bdaeb959251e22bd
         # Pinned origin: the wrapper withholds the capability token unless
         # REVIEW_SERVICE_URL's own origin matches it exactly.
         with:
