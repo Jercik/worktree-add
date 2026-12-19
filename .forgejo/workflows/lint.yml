@@ -60,16 +60,24 @@ jobs:
           clippy=$(cargo clippy -V) || rust_version_error 'cargo clippy -V failed'
           case "$clippy" in
             "clippy "*" ($revision "*) ;;
-            *) rust_version_error "got $clippy" ;;
+            *) rust_version_error "clippy is not from the rustc commit $revision, got $clippy" ;;
           esac
           formatter=$(cargo fmt --version) || rust_version_error 'cargo fmt --version failed (rustfmt required)'
           case "$formatter" in
             "rustfmt "*" ($revision "*) ;;
-            *) rust_version_error "got $formatter" ;;
+            *) rust_version_error "rustfmt is not from the rustc commit $revision, got $formatter" ;;
           esac
+
+      - name: Check for external Cargo dependencies
+        id: cargo-sources
+        working-directory: .
+        run: |
+          awk '/^[[:space:]]*source[[:space:]]*=/ { external = 1 }
+               END { if (external) print "external=true" }' 'Cargo.lock' >> "$GITHUB_OUTPUT"
 
       - name: Restore cargo registry
         id: cargo-cache
+        if: steps.cargo-sources.outputs.external == 'true'
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -77,6 +85,7 @@ jobs:
             /usr/local/cargo/registry/cache/
             /usr/local/cargo/git/db/
           key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-registry-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Fetch dependencies
         run: cargo fetch --locked
@@ -95,7 +104,7 @@ jobs:
         run: echo "verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Save cargo registry
-        if: github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cargo-sources.outputs.external == 'true' && github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
