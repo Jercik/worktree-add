@@ -41,30 +41,29 @@ jobs:
         run: |
           set -eu
           rust_version_error() {
-            printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need them baked into the image.\n' "1.99.1" "$1" >&2
+            printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need rustc, Cargo, Clippy and rustfmt baked into the image.\n' "1.99.1" "$1" >&2
             exit 1
           }
+          check_cargo_output() (
+            expected=$1
+            mismatch=$2
+            hint=$3
+            shift 3
+            observed=$(cargo "$@") || rust_version_error "cargo $* failed$hint"
+            case "$observed" in
+              $expected) ;;
+              *) rust_version_error "${mismatch}got $observed" ;;
+            esac
+          )
           compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
           release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
           [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
-          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
-          case "$cargo_version" in
-            "cargo 1.99.1 "*) ;;
-            *) rust_version_error "got $cargo_version" ;;
-          esac
+          check_cargo_output 'cargo 1.99.1 *' '' '' -V
           # Cargo subcommands can come from another installation on PATH.
           revision=$(printf '%s\n' "$compiler" | sed -n 's/^commit-hash: \([0-9a-f]\{10\}\)[0-9a-f]\{30\}$/\1/p')
           [ -n "$revision" ] || rust_version_error "missing rustc commit hash in $compiler"
-          clippy=$(cargo clippy -V) || rust_version_error 'cargo clippy -V failed'
-          case "$clippy" in
-            "clippy "*" ($revision "*) ;;
-            *) rust_version_error "clippy is not from the rustc commit $revision, got $clippy" ;;
-          esac
-          formatter=$(cargo fmt --version) || rust_version_error 'cargo fmt --version failed (rustfmt required)'
-          case "$formatter" in
-            "rustfmt "*" ($revision "*) ;;
-            *) rust_version_error "rustfmt is not from the rustc commit $revision, got $formatter" ;;
-          esac
+          check_cargo_output "clippy * ($revision *" "clippy is not from the rustc commit $revision, " '' clippy -V
+          check_cargo_output "rustfmt * ($revision *" "rustfmt is not from the rustc commit $revision, " ' (rustfmt required)' fmt --version
 
       - name: Check for external Cargo dependencies
         id: cargo-sources
@@ -86,6 +85,9 @@ jobs:
           restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-registry-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Fetch dependencies
+        # Fetch the whole lockfile: jobs sharing this key may need different
+        # crates. Exact hits never update the cache, so jobs would have to
+        # download any missing crates on every exact hit.
         run: cargo fetch --locked
 
       - name: rustfmt check

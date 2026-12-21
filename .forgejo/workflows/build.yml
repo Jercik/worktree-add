@@ -52,17 +52,24 @@ jobs:
         run: |
           set -eu
           rust_version_error() {
-            printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need them baked into the image.\n' "1.99.1" "$1" >&2
+            printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need rustc and Cargo baked into the image.\n' "1.99.1" "$1" >&2
             exit 1
           }
+          check_cargo_output() (
+            expected=$1
+            mismatch=$2
+            hint=$3
+            shift 3
+            observed=$(cargo "$@") || rust_version_error "cargo $* failed$hint"
+            case "$observed" in
+              $expected) ;;
+              *) rust_version_error "${mismatch}got $observed" ;;
+            esac
+          )
           compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
           release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
           [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
-          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
-          case "$cargo_version" in
-            "cargo 1.99.1 "*) ;;
-            *) rust_version_error "got $cargo_version" ;;
-          esac
+          check_cargo_output 'cargo 1.99.1 *' '' '' -V
       - name: Build and check the release binaries
         run: |
           node --input-type=module - <<'EOF'
@@ -91,7 +98,7 @@ jobs:
             } else if (Array.isArray(platform) && platform.length === 2 && platform.includes("darwin") && platform.includes("linux-gnu")) {
               platforms = ["darwin", "linux-gnu"];
             } else {
-              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to linux-gnu or [\"darwin\", \"linux-gnu\"].");
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to \"linux-gnu\" or [\"darwin\", \"linux-gnu\"].");
               process.exit(1);
             }
             const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);

@@ -75,7 +75,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Positive pull request number without a # prefix or leading zeros (for example, 123)"
+        description: "Select the main branch. Enter the positive number of an open, unmerged pull request without a # prefix or leading zeros (for example, 123)."
         required: true
         type: string
 
@@ -94,7 +94,7 @@ jobs:
     name: Review
     steps:
       - name: Run review wrapper
-        uses: https://code.j4k.dev/j4k-oss/review-wrapper@564ce580f28b5e78f2da21a2ff047ba69fe418c2
+        uses: https://code.j4k.dev/j4k-oss/review-wrapper@3698b848bffe0293b2f8e94cd941d9c0487eb3a1
         # The wrapper withholds the capability token unless the origin of
         # `REVIEW_SERVICE_URL` matches `expected-service-origin` exactly.
         with:
