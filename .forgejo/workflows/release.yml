@@ -218,8 +218,10 @@ jobs:
             }
             console.log(tag + " is already released; nothing to release.");
             const commit = process.env.GITHUB_SHA;
-            const { tip } = branchTip(process.env.GITHUB_REF, commit);
-            if (tip !== undefined && tip !== commit) {
+            const { tip, problem } = branchTip(process.env.GITHUB_REF, commit);
+            if (problem) {
+              console.log("Keeping checks enabled: " + problem);
+            } else if (tip !== commit) {
               console.log("Skipping lint and tests for " + commit + ": branch tip is " + tip + ".");
               appendFileSync(outputFile, "skip_checks=true\n");
             }
