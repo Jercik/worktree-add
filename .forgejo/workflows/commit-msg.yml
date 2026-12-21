@@ -35,7 +35,6 @@ jobs:
       - name: Read the current pull request
         # Reruns can replay stale metadata, so read the current pull request;
         # validation still uses this run's event head.
-        # Only this step needs the job token.
         shell: bash
         env:
           # Pass attacker-controllable event fields via env, never inline in run: (script injection).
