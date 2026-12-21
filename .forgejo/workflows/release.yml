@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Verify Rust compiler and Cargo
+      - name: Verify Rust toolchain
         run: |
           set -eu
           rust_version_error() {
@@ -80,7 +80,7 @@ jobs:
             } else {
               const hint = settings["npm-package"] === true
                 ? 'For npm packaging, set package.metadata.j4k.release-platform = ["darwin", "linux-gnu"] in Cargo.toml.'
-                : 'Omit it for Darwin, or set it to "linux-gnu" or ["darwin", "linux-gnu"].';
+                : 'For binary-only products without OCI publishing, omit it for Darwin; otherwise set it to "linux-gnu" or ["darwin", "linux-gnu"].';
               console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". " + hint);
               process.exit(1);
             }
@@ -142,8 +142,14 @@ jobs:
               if (matches.length > 1) return { problem: "git ls-remote returned multiple records for " + ref + "." };
               const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
               if (!sha.test(commit)) return { problem: "The release commit ID is missing or malformed." };
-              if (row.extra !== undefined || !sha.test(row.object) || row.object.length !== commit.length) {
-                return { problem: "Expected git ls-remote to return a " + commit.length + "-digit hex ID and " + ref + " with no extra fields." };
+              if (row.extra !== undefined) {
+                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID and " + ref + " with no extra fields (found extra fields)." };
+              }
+              if (row.object.length !== commit.length) {
+                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID for " + ref + " (got wrong length)." };
+              }
+              if (!sha.test(row.object)) {
+                return { problem: "Expected git ls-remote to return a " + commit.length + "-character lowercase hex object ID for " + ref + " (got non-lowercase or non-hex characters)." };
               }
               return { tip: row.object };
             }
@@ -196,7 +202,7 @@ jobs:
             const minimum = outstanding[0].version.join(".");
             const tags = outstanding.map((entry) => entry.tag).join(", ");
             fail("No stable tag covers these prereleases: " + tags + ". " +
-              "If a stable release at v" + minimum + " or above was already published, restore its tag and rerun with Cargo.toml at the highest stable tag's version, or higher for a new release. " +
+              "If a stable release at v" + minimum + " or above is already published, restore its tag. Then rerun with Cargo.toml at the highest stable tag's version to finish with nothing released, or at a higher version to publish a new release. " +
               "Otherwise, temporarily move the listed tags outside the v* namespace, then run the release with Cargo.toml at " + minimum + " or above. Restore the prerelease tags once the stable release is published.");
           }
 
@@ -213,7 +219,10 @@ jobs:
             if (release.status !== 200) {
               fail("Reading the release for " + tag + " answered HTTP " + release.status + ".");
             }
-            if (release.body.draft !== false) {
+            if (typeof release.body?.draft !== "boolean") {
+              fail("Could not determine the draft/published status of the release for " + tag + " from the release response (draft: " + JSON.stringify(release.body?.draft) + ").");
+            }
+            if (release.body.draft) {
               fail(tag + " is tagged but its release is not published (draft: " + JSON.stringify(release.body.draft) + "). Publish it, or raise the version in Cargo.toml above " + version + ".");
             }
             console.log(tag + " is already released; nothing to release.");
@@ -282,7 +291,7 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Verify Rust compiler and Cargo
+      - name: Verify Rust toolchain
         run: |
           set -eu
           rust_version_error() {
@@ -328,7 +337,7 @@ jobs:
             } else {
               const hint = settings["npm-package"] === true
                 ? 'For npm packaging, set package.metadata.j4k.release-platform = ["darwin", "linux-gnu"] in Cargo.toml.'
-                : 'Omit it for Darwin, or set it to "linux-gnu" or ["darwin", "linux-gnu"].';
+                : 'For binary-only products without OCI publishing, omit it for Darwin; otherwise set it to "linux-gnu" or ["darwin", "linux-gnu"].';
               console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". " + hint);
               process.exit(1);
             }

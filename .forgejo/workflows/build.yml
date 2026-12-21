@@ -48,28 +48,21 @@ jobs:
           key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Verify Rust compiler and Cargo
+      - name: Verify Rust toolchain
         run: |
           set -eu
           rust_version_error() {
             printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need rustc and Cargo baked into the image.\n' "1.99.1" "$1" >&2
             exit 1
           }
-          check_cargo_output() (
-            expected=$1
-            mismatch=$2
-            hint=$3
-            shift 3
-            observed=$(cargo "$@") || rust_version_error "cargo $* failed$hint"
-            case "$observed" in
-              $expected) ;;
-              *) rust_version_error "${mismatch}got $observed" ;;
-            esac
-          )
           compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
           release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
-          [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
-          check_cargo_output 'cargo 1.99.1 *' '' '' -V
+          [ "$release" = "1.99.1" ] || rust_version_error "rustc -vV returned '$compiler'"
+          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
+          case "$cargo_version" in
+            'cargo 1.99.1 '*) ;;
+            *) rust_version_error "cargo -V returned '$cargo_version'" ;;
+          esac
       - name: Build and check the release binaries
         run: |
           node --input-type=module - <<'EOF'
@@ -98,7 +91,10 @@ jobs:
             } else if (Array.isArray(platform) && platform.length === 2 && platform.includes("darwin") && platform.includes("linux-gnu")) {
               platforms = ["darwin", "linux-gnu"];
             } else {
-              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to \"linux-gnu\" or [\"darwin\", \"linux-gnu\"].");
+              const hint = settings["npm-package"] === true
+                ? 'For npm packaging, set package.metadata.j4k.release-platform = ["darwin", "linux-gnu"] in Cargo.toml.'
+                : 'For binary-only products without OCI publishing, omit it for Darwin; otherwise set it to "linux-gnu" or ["darwin", "linux-gnu"].';
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". " + hint);
               process.exit(1);
             }
             const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
@@ -123,7 +119,10 @@ jobs:
           }
 
           function signatureProblem(bytes, offset, size) {
-            if (size < 12 || offset + size > bytes.length) {
+            if (size < 12) {
+              return "has a code signature shorter than 12 bytes";
+            }
+            if (offset + size > bytes.length) {
               return "has a code signature that lies outside the file";
             }
             const blob = bytes.subarray(offset, offset + size);

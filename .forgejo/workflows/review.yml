@@ -6,9 +6,8 @@
 # change which steps receive the capability token.
 # The wrapper must not check out or run PR code: that code could read the token.
 #
-# On fork PRs, the wrapper warns in a PR comment that no review ran, then
-# succeeds. Keep the fork check inside the wrapper: a skipped job can
-# satisfy a required check in Forgejo without posting that warning.
+# Keep the fork check inside the wrapper: a skipped job can satisfy a
+# required check in Forgejo without posting a warning.
 #
 # Grant Actions write access only to people you trust with the capability
 # token (`REVIEW_CAPABILITY_TOKEN`). The job's `if:` cannot protect the token:
@@ -29,37 +28,28 @@
 # names the PR's group.
 #
 # Overlapping runs can post the same comment twice if both see its marker
-# missing before either posts the comment. After cancellation, a later run
-# can restore missing PR comments by checking for those markers.
+# missing before either posts the comment.
 #
 # Group runs by PR number so a dispatch on `main` replaces the active
 # workflow run for that PR. Grouping by `github.ref` would separate a
 # stacked PR from its manual dispatch: `pull_request_target` uses the PR's
 # base branch, which need not be `main`.
 #
-# If `cancel-in-progress` interrupts the first attempt of the original
-# `pull_request_target` run after the summary appears, a finding can remain
-# in the PR summary without a follow-up issue. Only that attempt can open
-# an issue or append a report. Repeating a write that succeeded without
-# confirmation could duplicate the issue or report.
-#
-# A rerun or another `pull_request_target` run reusing that review can
-# confirm an existing issue or report but cannot file a missing one.
-# A manual dispatch can do neither.
+# If `cancel-in-progress` interrupts a `pull_request_target` run after the
+# summary appears, a finding can remain in the PR summary without a follow-up
+# issue. Repeating a write that succeeded without confirmation could duplicate
+# the issue or report.
 #
 # After cancellation, check each intended follow-up in the summary against
 # new issues and reports on matching issues. A missing link alone doesn't
 # mean filing failed.
 #
-# The wrapper rejects all noncanonical PR numbers, including `007`, before
-# review. On `main`, a dispatch with `007` selects `review-007` and cannot
-# cancel a run in `review-7`.
-#
-# Forgejo lowercases the group name but neither trims whitespace nor
-# converts the input to a number. Accepting `007` as `7` in the wrapper
-# would let two runs review PR 7 in separate groups.
-# Converting `007` to a number in the group expression would let the
-# dispatch cancel PR 7's active run before the wrapper rejects the input.
+# Dispatching with `007` on `main` cannot cancel a run in `review-7`,
+# because Forgejo preserves leading zeros and the dispatch runs in
+# `review-007`. Converting it to a number in the group expression would
+# let it cancel PR 7's active run before the wrapper rejects the input.
+# The wrapper rejects `007` because accepting it as `7` would let two
+# runs review PR 7 in separate groups.
 #
 # A base-branch retarget fires only `edited`. Title and body edits also
 # fire it, so they can interrupt a workflow run even when the head is unchanged.
@@ -75,7 +65,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Select the main branch. Enter the positive number of an open, unmerged pull request without a # prefix or leading zeros (for example, 123)."
+        description: "Select the main branch. Enter the positive number of an open, unmerged pull request without a # prefix or leading zeros (for example, 123). Shares the PR's concurrency group and can cancel an active PR run without updating the Review check."
         required: true
         type: string
 
