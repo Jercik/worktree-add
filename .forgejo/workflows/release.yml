@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       release: ${{ steps.plan.outputs.release }}
+      skip_checks: ${{ steps.plan.outputs.skip_checks }}
       version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
@@ -52,8 +53,8 @@ jobs:
         run: |
           set -euo pipefail
           metadata="$(cargo metadata --no-deps --format-version 1)"
-          tags="$(git ls-remote --tags --refs origin)"
-          CARGO_METADATA="$metadata" REMOTE_TAGS="$tags" node --input-type=module - <<'EOF'
+          refs="$(git ls-remote --refs origin 'refs/tags/*' "$GITHUB_REF")"
+          CARGO_METADATA="$metadata" REMOTE_REFS="$refs" node --input-type=module - <<'EOF'
           import { appendFileSync } from "node:fs";
 
           function rootCargoRelease(metadata) {
@@ -117,6 +118,15 @@ jobs:
             return 0;
           }
 
+          function supersededBy(refs, branch, commit) {
+            const sha = /^[a-f0-9]{40}$/u;
+            if (!branch?.startsWith("refs/heads/") || !sha.test(commit)) return undefined;
+            const matches = refs.filter(([, ref]) => ref === branch);
+            if (matches.length !== 1 || matches[0].length !== 2) return undefined;
+            const [[tip]] = matches;
+            return sha.test(tip) && tip !== commit ? tip : undefined;
+          }
+
           async function readRelease(tag) {
             const url = required("GITHUB_SERVER_URL") + "/api/v1/repos/" + required("GITHUB_REPOSITORY") + "/releases/tags/" + tag;
             try {
@@ -139,13 +149,10 @@ jobs:
 
           const prereleases = [];
           let highest;
-          for (const line of required("REMOTE_TAGS").split("\n")) {
-            if (line === "") {
-              continue;
-            }
-            const ref = line.split("\t")[1];
+          const refs = required("REMOTE_REFS").split("\n").filter(Boolean).map((line) => line.split("\t"));
+          for (const [sha, ref] of refs) {
             if (ref === undefined) {
-              fail("git ls-remote printed a line without a ref: " + line);
+              fail("git ls-remote printed a line without a ref: " + sha);
             }
             if (!ref.startsWith("refs/tags/v")) {
               continue;
@@ -194,6 +201,12 @@ jobs:
               fail(tag + " is tagged but its release is not published (draft: " + JSON.stringify(release.body.draft) + "). Publish it, or raise the version in Cargo.toml above " + version + ".");
             }
             console.log(tag + " is already released; nothing to release.");
+            const commit = process.env.GITHUB_SHA;
+            const tip = supersededBy(refs, process.env.GITHUB_REF, commit);
+            if (tip !== undefined) {
+              console.log("Skipping lint and tests for " + commit + ": branch tip is " + tip + ".");
+              appendFileSync(outputFile, "skip_checks=true\n");
+            }
           } else {
             console.log("Releasing v" + version + (highest === undefined ? ", the first release." : ", above " + highest.tag + "."));
           }
@@ -201,9 +214,13 @@ jobs:
           EOF
 
   lint:
+    needs: plan
+    if: always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.skip_checks != 'true')
     uses: ./.forgejo/workflows/lint.yml
 
   test:
+    needs: plan
+    if: always() && !cancelled() && (needs.plan.result != 'success' || needs.plan.outputs.skip_checks != 'true')
     uses: ./.forgejo/workflows/test.yml
 
   release:
