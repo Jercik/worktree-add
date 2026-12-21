@@ -1,5 +1,5 @@
 ---
-# Generated file. Edit the source template instead.
+# Generated file. Regeneration overwrites direct edits; edit the source template instead.
 #
 # Thin caller: the review-wrapper action IS the PR's "Review" check.
 # `pull_request_target` uses the base branch's workflow, so the PR cannot
@@ -65,7 +65,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Select the main branch. Enter the positive number of an open, unmerged pull request without a # prefix or leading zeros (for example, 123). Shares the PR's concurrency group and can cancel an active PR run without updating the Review check."
+        description: "Select the main branch. Enter the positive number of an open pull request without a # prefix or leading zeros (for example, 123). Shares the PR's concurrency group and can cancel an active PR run without updating the Review check."
         required: true
         type: string
 
@@ -85,8 +85,6 @@ jobs:
     steps:
       - name: Run review wrapper
         uses: https://code.j4k.dev/j4k-oss/review-wrapper@3698b848bffe0293b2f8e94cd941d9c0487eb3a1
-        # The wrapper withholds the capability token unless the origin of
-        # `REVIEW_SERVICE_URL` matches `expected-service-origin` exactly.
         with:
           expected-service-origin: https://review.j4k.dev
           max-failed-unit-percent: "0"

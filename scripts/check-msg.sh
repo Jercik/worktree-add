@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generated file. Edit the source template instead.
+# Generated file. Regeneration overwrites direct edits; edit the source template instead.
 set -euo pipefail
 export LC_ALL=C.UTF-8
 
