@@ -63,7 +63,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Dispatching shares the PR's concurrency group and can cancel an active PR run without updating the Review check. Select the main branch and enter the positive number of an open pull request without a # prefix or leading zeros (for example, 123)."
+        description: "Dispatching shares the PR's concurrency group and can cancel an active PR run without updating the Review check. Select the main branch and enter the positive number of an open same-repository pull request without a # prefix or leading zeros (for example, 123); fork PRs are skipped."
         required: true
         type: string
 

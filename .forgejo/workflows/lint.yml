@@ -100,9 +100,9 @@ jobs:
           restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-registry-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Fetch dependencies
-        # Fetch the whole lockfile: jobs sharing this key may need different
-        # crates. Exact hits never update the cache, so jobs would have to
-        # download any missing crates on every exact hit.
+        # Fetch the whole lockfile: jobs sharing the registry cache key restored
+        # above may need different crates. Exact hits never update the cache, so
+        # jobs would have to download any missing crates on every exact hit.
         run: cargo fetch --locked
 
       - name: rustfmt check

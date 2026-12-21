@@ -32,12 +32,13 @@ jobs:
           # The validation step executes the PR's helper; do not persist its token.
           persist-credentials: false
 
+      # In both scripts below, pass attacker-controllable event fields through
+      # env. Interpolating them directly into run can inject shell commands.
       - name: Read the current pull request
         # Reruns can replay stale metadata, so read the current pull request;
         # validation still uses this run's event head.
         shell: bash
         env:
-          # Pass attacker-controllable event fields via env, never inline in run: (script injection).
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPOSITORY: ${{ github.repository }}
           API_URL: ${{ github.api_url }}
@@ -83,7 +84,6 @@ jobs:
         # repository's merge settings decide which merge methods apply.
         shell: bash
         env:
-          # Pass attacker-controllable event fields via env, never inline in run: (script injection).
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
