@@ -37,21 +37,14 @@ jobs:
             printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need rustc and Cargo baked into the image.\n' "1.99.1" "$1" >&2
             exit 1
           }
-          check_cargo_output() (
-            expected=$1
-            mismatch=$2
-            hint=$3
-            shift 3
-            observed=$(cargo "$@") || rust_version_error "cargo $* failed$hint"
-            case "$observed" in
-              $expected) ;;
-              *) rust_version_error "${mismatch}got $observed" ;;
-            esac
-          )
           compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
           release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
-          [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
-          check_cargo_output 'cargo 1.99.1 *' '' '' -V
+          [ "$release" = "1.99.1" ] || rust_version_error "rustc -vV returned '$compiler'"
+          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
+          case "$cargo_version" in
+            'cargo 1.99.1 '*) ;;
+            *) rust_version_error "cargo -V returned '$cargo_version'" ;;
+          esac
       - name: Compare the Cargo.toml version with the release tags
         id: plan
         shell: bash
@@ -85,7 +78,10 @@ jobs:
             } else if (Array.isArray(platform) && platform.length === 2 && platform.includes("darwin") && platform.includes("linux-gnu")) {
               platforms = ["darwin", "linux-gnu"];
             } else {
-              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to \"linux-gnu\" or [\"darwin\", \"linux-gnu\"].");
+              const hint = settings["npm-package"] === true
+                ? 'For npm packaging, set package.metadata.j4k.release-platform = ["darwin", "linux-gnu"] in Cargo.toml.'
+                : 'Omit it for Darwin, or set it to "linux-gnu" or ["darwin", "linux-gnu"].';
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". " + hint);
               process.exit(1);
             }
             const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
@@ -125,13 +121,33 @@ jobs:
             return 0;
           }
 
-          function supersededBy(refs, branch, commit) {
-            const sha = /^[a-f0-9]{40}$/u;
-            if (!branch?.startsWith("refs/heads/") || !sha.test(commit)) return undefined;
-            const matches = refs.filter(([, ref]) => ref === branch);
-            if (matches.length !== 1 || matches[0].length !== 2) return undefined;
-            const [[tip]] = matches;
-            return sha.test(tip) && tip !== commit ? tip : undefined;
+          function parseRemoteRefs(output) {
+            const branches = [];
+            const versionTags = [];
+            for (const line of output.split("\n")) {
+              if (!line) continue;
+              const [object, ref, extra] = line.split("\t");
+              if (!ref) fail("git ls-remote printed a line without a ref: " + line);
+              if (ref.startsWith("refs/heads/")) {
+                branches.push({ ref, object, extra });
+              } else if (ref.startsWith("refs/tags/v")) {
+                versionTags.push({ tag: ref.slice("refs/tags/".length), object });
+              }
+            }
+
+            function branchTip(ref, commit) {
+              const matches = branches.filter((branch) => branch.ref === ref);
+              const [row] = matches;
+              if (!row) return { problem: "git ls-remote returned no record for " + ref + "." };
+              if (matches.length > 1) return { problem: "git ls-remote returned multiple records for " + ref + "." };
+              const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
+              if (!sha.test(commit)) return { problem: "The release commit ID is missing or malformed." };
+              if (row.extra !== undefined || !sha.test(row.object) || row.object.length !== commit.length) {
+                return { problem: "Expected git ls-remote to return a " + commit.length + "-digit hex ID and " + ref + " with no extra fields." };
+              }
+              return { tip: row.object };
+            }
+            return { branchTip, versionTags };
           }
 
           async function readRelease(tag) {
@@ -156,15 +172,8 @@ jobs:
 
           const prereleases = [];
           let highest;
-          const refs = required("REMOTE_REFS").split("\n").filter(Boolean).map((line) => line.split("\t"));
-          for (const [sha, ref] of refs) {
-            if (ref === undefined) {
-              fail("git ls-remote printed a line without a ref: " + sha);
-            }
-            if (!ref.startsWith("refs/tags/v")) {
-              continue;
-            }
-            const tag = ref.slice("refs/tags/".length);
+          const { versionTags, branchTip } = parseRemoteRefs(required("REMOTE_REFS"));
+          for (const { tag } of versionTags) {
             const tagged = parseVersion(tag.slice(1));
             if (tagged === undefined) {
               const match = /^v([^-]+)-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u.exec(tag);
@@ -209,8 +218,8 @@ jobs:
             }
             console.log(tag + " is already released; nothing to release.");
             const commit = process.env.GITHUB_SHA;
-            const tip = supersededBy(refs, process.env.GITHUB_REF, commit);
-            if (tip !== undefined) {
+            const { tip } = branchTip(process.env.GITHUB_REF, commit);
+            if (tip !== undefined && tip !== commit) {
               console.log("Skipping lint and tests for " + commit + ": branch tip is " + tip + ".");
               appendFileSync(outputFile, "skip_checks=true\n");
             }
@@ -278,21 +287,14 @@ jobs:
             printf 'Expected the Rust %s toolchain; %s. Check PATH and the installed tools. Container jobs need rustc and Cargo baked into the image.\n' "1.99.1" "$1" >&2
             exit 1
           }
-          check_cargo_output() (
-            expected=$1
-            mismatch=$2
-            hint=$3
-            shift 3
-            observed=$(cargo "$@") || rust_version_error "cargo $* failed$hint"
-            case "$observed" in
-              $expected) ;;
-              *) rust_version_error "${mismatch}got $observed" ;;
-            esac
-          )
           compiler=$(rustc -vV) || rust_version_error 'rustc -vV failed'
           release=$(printf '%s\n' "$compiler" | sed -n 's/^release: //p')
-          [ "$release" = "1.99.1" ] || rust_version_error "got $compiler"
-          check_cargo_output 'cargo 1.99.1 *' '' '' -V
+          [ "$release" = "1.99.1" ] || rust_version_error "rustc -vV returned '$compiler'"
+          cargo_version=$(cargo -V) || rust_version_error 'cargo -V failed'
+          case "$cargo_version" in
+            'cargo 1.99.1 '*) ;;
+            *) rust_version_error "cargo -V returned '$cargo_version'" ;;
+          esac
       - name: Build and check the release binaries
         id: build
         run: |
@@ -322,7 +324,10 @@ jobs:
             } else if (Array.isArray(platform) && platform.length === 2 && platform.includes("darwin") && platform.includes("linux-gnu")) {
               platforms = ["darwin", "linux-gnu"];
             } else {
-              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". Omit it for Darwin, or set it to \"linux-gnu\" or [\"darwin\", \"linux-gnu\"].");
+              const hint = settings["npm-package"] === true
+                ? 'For npm packaging, set package.metadata.j4k.release-platform = ["darwin", "linux-gnu"] in Cargo.toml.'
+                : 'Omit it for Darwin, or set it to "linux-gnu" or ["darwin", "linux-gnu"].';
+              console.error("::error::Unsupported package.metadata.j4k.release-platform: " + JSON.stringify(platform) + ". " + hint);
               process.exit(1);
             }
             const binaries = rootPackage.targets.filter((target) => target.kind.includes("bin")).map((target) => target.name);
@@ -347,7 +352,10 @@ jobs:
           }
 
           function signatureProblem(bytes, offset, size) {
-            if (size < 12 || offset + size > bytes.length) {
+            if (size < 12) {
+              return "has a code signature shorter than 12 bytes";
+            }
+            if (offset + size > bytes.length) {
               return "has a code signature that lies outside the file";
             }
             const blob = bytes.subarray(offset, offset + size);
@@ -535,6 +543,43 @@ jobs:
           request() {
             curl -sS --max-time 300 -o "$body" -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" "$@"
           }
+          draft_id() {
+            node --input-type=module - "$body" "$tag" <<'EOF'
+          import { readFileSync } from "node:fs";
+
+          function parseRelease(text, tag) {
+            let release;
+            try {
+              release = JSON.parse(text, (key, value, context) => {
+                if (key !== "id") return value;
+                return Number.isSafeInteger(value) && value > 0 && context.source === String(value) ? value : null;
+              });
+            } catch {
+              throw new Error("The release API returned invalid JSON for " + tag + ".");
+            }
+            if (typeof release?.draft !== "boolean") {
+              throw new Error("The release API did not return a boolean draft field for " + tag + ".");
+            }
+            if (release.tag_name !== tag) {
+              throw new Error("The release API did not return the expected tag " + tag + ".");
+            }
+            if (!release.id) {
+              throw new Error("The release API did not return a valid release ID for " + tag + ".");
+            }
+            return release;
+          }
+
+          const [, , body, tag] = process.argv;
+          try {
+            const release = parseRelease(readFileSync(body, "utf8"), tag);
+            if (!release.draft) throw new Error(tag + " already has a published release.");
+            console.log(release.id);
+          } catch (error) {
+            console.error("::error::" + error.message);
+            process.exitCode = 1;
+          }
+          EOF
+          }
           refuse() {
             echo "::error::$1 answered HTTP $2: $(head -c 2000 "$body")"
             exit 1
@@ -544,11 +589,7 @@ jobs:
             404) ;;
             200)
               # Checking Git tags alone would miss an untagged draft left by a failed upload.
-              if ! jq -e '.draft == true' "$body" > /dev/null; then
-                echo "::error::$tag already has a published release."
-                exit 1
-              fi
-              stale="$(jq -er '.id' "$body")"
+              stale="$(draft_id)"
               status="$(request -X DELETE "$api/$stale")"
               [ "$status" = 204 ] || refuse "Deleting the stale draft release $stale for $tag" "$status"
               echo "Deleted the stale draft release $stale for $tag."
@@ -558,7 +599,7 @@ jobs:
           payload="$(jq -n --arg tag "$tag" --arg sha "$SHA" '{tag_name: $tag, target_commitish: $sha, name: $tag, draft: true}')"
           status="$(request -X POST -H 'Content-Type: application/json' --data "$payload" "$api")"
           [ "$status" = 201 ] || refuse "Creating the draft release for $tag" "$status"
-          id="$(jq -er '.id' "$body")"
+          id="$(draft_id)"
           for asset in "$ASSETS"/*; do
             name="${asset##*/}"
             status="$(request -X POST -F "attachment=@$asset" "$api/$id/assets?name=$name")"
