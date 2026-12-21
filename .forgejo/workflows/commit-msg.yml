@@ -2,8 +2,6 @@
 # Generated file. Regeneration overwrites direct edits; edit the source template instead.
 name: commit-msg
 
-# Enforce commit-message policy before merge; see the validation step below.
-
 on:
   pull_request:
     # `edited` is required: a base-branch retarget fires only `edited`. It also

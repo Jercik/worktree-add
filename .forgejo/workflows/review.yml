@@ -44,12 +44,10 @@
 # new issues and reports on matching issues. A missing link alone doesn't
 # mean filing failed.
 #
-# Dispatching with `007` on `main` cannot cancel a run in `review-7`,
-# because Forgejo preserves leading zeros and the dispatch runs in
-# `review-007`. Converting it to a number in the group expression would
-# let it cancel PR 7's active run before the wrapper rejects the input.
-# The wrapper rejects `007` because accepting it as `7` would let two
-# runs review PR 7 in separate groups.
+# Forgejo preserves leading zeros (for example, `007`). Converting the
+# input to a number in the group expression would let it cancel PR 7's
+# active run before validation rejects it; accepting both forms would
+# let two runs review PR 7 in separate groups.
 #
 # A base-branch retarget fires only `edited`. Title and body edits also
 # fire it, so they can interrupt a workflow run even when the head is unchanged.
