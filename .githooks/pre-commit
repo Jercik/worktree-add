@@ -3,6 +3,11 @@
 # Native Git hook - enable with: git config core.hooksPath .githooks
 set -euo pipefail
 
+# Inherited GIT_*_PATHSPECS settings would change which files the hook's pathspecs match.
+git_with_hook_pathspecs() {
+  GIT_LITERAL_PATHSPECS=0 GIT_GLOB_PATHSPECS=0 GIT_NOGLOB_PATHSPECS=0 GIT_ICASE_PATHSPECS=0 git "$@"
+}
+
 ignored_staged_paths=(
   ":(exclude).claude/**"
   ":(exclude).clawpatch/**"
@@ -12,9 +17,19 @@ ignored_staged_paths=(
   ":(exclude).agents/**/*.md"
 )
 
-git diff --cached --check -- . "${ignored_staged_paths[@]}"
+has_staged_changes() {
+  local status=0
+  git_with_hook_pathspecs diff --cached --quiet -- "$@" || status=$?
+  case "$status" in
+    0) return 1 ;;
+    1) return 0 ;;
+    *) exit "$status" ;;
+  esac
+}
 
-if git diff --cached --quiet -- . "${ignored_staged_paths[@]}"; then
+git_with_hook_pathspecs diff --cached --check -- . "${ignored_staged_paths[@]}"
+
+if ! has_staged_changes . "${ignored_staged_paths[@]}"; then
   exit 0
 fi
 
@@ -92,16 +107,11 @@ git --git-dir="$git_common_dir" -c worktree.useRelativePaths=false -c core.hooks
     'cargo 1.99.1 '*) ;;
     *) rust_version_error "cargo -V returned '$cargo_version'" ;;
   esac
-  # Cargo subcommands can come from another installation on PATH.
-  commit_hash_count=$(printf '%s\n' "$compiler" | grep -c '^commit-hash: ' || true)
-  [ "$commit_hash_count" -gt 0 ] || rust_version_error "missing rustc commit-hash in '$compiler'"
-  [ "$commit_hash_count" -eq 1 ] || rust_version_error "multiple rustc commit-hash lines in '$compiler'"
   commit_hash=$(printf '%s\n' "$compiler" | sed -n 's/^commit-hash: //p')
-  [ -n "$commit_hash" ] || rust_version_error "missing rustc commit-hash in '$compiler'"
-  case "$commit_hash" in
-    *[!0-9a-f]*) rust_version_error "rustc -vV commit-hash must be 40 lowercase hexadecimal digits; got '$commit_hash'" ;;
-  esac
-  [ "${#commit_hash}" -eq 40 ] || rust_version_error "rustc -vV commit-hash must be 40 lowercase hexadecimal digits; got '$commit_hash'"
+  if [ "${#commit_hash}" -ne 40 ] || [ "${commit_hash%%[!0-9a-f]*}" != "$commit_hash" ]; then
+    rust_version_error "rustc -vV must print one commit-hash of 40 lowercase hexadecimal digits; got '$compiler'"
+  fi
+  # Cargo subcommands such as clippy and rustfmt can come from another installation on PATH.
   check_cargo_component() (
     tool=$1
     hint=$2

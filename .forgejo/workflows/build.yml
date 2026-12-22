@@ -74,7 +74,7 @@ jobs:
             const manifest = metadata.workspace_root + "/Cargo.toml";
             const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
             if (rootPackage === undefined) {
-              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The release workflow versions and builds the root package, so there is nothing to release.");
               process.exit(1);
             }
             const settings = rootPackage.metadata?.j4k;

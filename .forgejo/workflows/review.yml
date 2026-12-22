@@ -1,56 +1,44 @@
 ---
 # Generated file. Regeneration overwrites direct edits; edit the source template instead.
-#
-# Thin caller: the review-wrapper action IS the PR's "Review" check.
 # `pull_request_target` uses the base branch's workflow, so the PR cannot
 # change which steps receive the capability token.
 # The wrapper must not check out or run PR code: that code could read the token.
 #
-# Keep the fork check inside the wrapper: a skipped job can satisfy a
-# required check in Forgejo without posting a warning.
+# Keep the fork check inside the wrapper: Forgejo counts a skipped job as
+# passing, and a skipped job cannot warn that the PR was not reviewed.
 #
 # Grant Actions write access only to people you trust with the capability
-# token (`REVIEW_CAPABILITY_TOKEN`). The job's `if:` cannot protect the token:
-# anyone with Actions write access can dispatch a revision of the workflow
-# without the `main` check.
+# token (`REVIEW_CAPABILITY_TOKEN`): they can dispatch a revision of this
+# workflow whose job has no `main` check.
 #
 # Keep the event allowlist in `if:` so that adding a trigger alone cannot
 # start the review job.
 #
-# Unlike push and pull request events, `workflow_dispatch` produces no
-# commit status in Forgejo. Neither a successful manual review nor a
-# skipped dispatch can make the PR's Review check pass.
-# A dispatch can still cancel the PR's run without posting a replacement status.
+# Forgejo posts no commit status for `workflow_dispatch`, so a dispatch can
+# cancel the PR's run but never make its Review check pass.
+#
+# Group runs by PR number, because overlapping runs can post the same comment
+# twice. Grouping by `github.ref` would separate a stacked PR from its manual
+# dispatch: `pull_request_target` uses the PR's base branch, which need not be
+# `main`.
 #
 # Keep off-main dispatches in separate groups. Forgejo cancels the previous
-# workflow run in a group before checking the job's `if:`. Even a skipped
-# dispatch can cancel the PR's run if the workflow on the selected revision
-# names the PR's group.
+# run in a group before checking the job's `if:`, so in the PR's group even a
+# skipped dispatch would cancel the PR's run.
 #
-# Overlapping runs can post the same comment twice if both see its marker
-# missing before either posts the comment.
+# Keep the dispatched PR number as typed. The wrapper rejects `007`: accepting
+# it would let two runs review PR 7 at once, in groups `review-007` and
+# `review-7`. Converting it to a number in the group expression would cancel
+# PR 7's run before the wrapper rejects it.
 #
-# Group runs by PR number so a dispatch on `main` replaces the active
-# workflow run for that PR. Grouping by `github.ref` would separate a
-# stacked PR from its manual dispatch: `pull_request_target` uses the PR's
-# base branch, which need not be `main`.
+# A run cancelled after posting its summary can leave a finding without its
+# follow-up issue. Check each follow-up in the summary against new issues and
+# reports on matching issues; a missing link alone doesn't mean filing failed.
+# Neither a rerun nor a later run can file it: only the run that started the
+# review can, on its first attempt.
 #
-# If `cancel-in-progress` interrupts a `pull_request_target` run after the
-# summary appears, a finding can remain in the PR summary without a follow-up
-# issue. Repeating a write that succeeded without confirmation could duplicate
-# the issue or report.
-#
-# After cancellation, check each intended follow-up in the summary against
-# new issues and reports on matching issues. A missing link alone doesn't
-# mean filing failed.
-#
-# Forgejo preserves leading zeros (for example, `007`). Converting the
-# input to a number in the group expression would let it cancel PR 7's
-# active run before validation rejects it; accepting both forms would
-# let two runs review PR 7 in separate groups.
-#
-# A base-branch retarget fires only `edited`. Title and body edits also
-# fire it, so they can interrupt a workflow run even when the head is unchanged.
+# Keep `edited`: a base-branch retarget fires nothing else. Title and body
+# edits fire it too, so they restart an active review.
 #
 # The wrapper must never trigger another review with its own writes.
 # For example, pushing to the PR head would fire `synchronize`. Before
@@ -63,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "Dispatching shares the PR's concurrency group and can cancel an active PR run without updating the Review check. Select the main branch and enter the positive number of an open same-repository pull request without a # prefix or leading zeros (for example, 123); fork PRs are skipped."
+        description: "A manual review can cancel the pull request's active run and never updates its Review check. Select main. Enter the number of an open pull request without a # prefix or leading zeros (for example, 123). Fork pull requests are not reviewed."
         required: true
         type: string
 
@@ -77,7 +65,7 @@ jobs:
       github.event_name == 'pull_request_target' ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    # Limit runner occupancy even if retries or reconciliation are unfinished.
+    # Limit runner occupancy even if the wrapper has not finished.
     timeout-minutes: 175
     name: Review
     steps:

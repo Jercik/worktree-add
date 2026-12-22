@@ -11,16 +11,13 @@ on:
 jobs:
   commitlint:
     # When a trusted user edits or reopens a fork or AGit PR whose poster lacks
-    # Actions trust, Forgejo runs this base copy without approval.
-    # The job checks out that PR's head and executes its checker, so the PR's code
-    # would run on a root runner. Fork and AGit PRs therefore skip this check.
-    # Forgejo counts the skip as a pass, so the `same-repo-pr` job fails these PRs instead.
-    # The poster's own events run the PR's copy of this workflow, where this guard
-    # could be deleted. Forgejo's Actions approval covers AGit PRs as it covers forks,
-    # so those runs start only after approval.
-    # An AGit PR names this repository as its head repository, so `head.repo.full_name`
-    # and `head.repo.fork` cannot exclude it. Only its `flow` of 1 can; a branch PR has 0.
-    # Keep toJSON: a bare flow == 0 also admits a missing, null, '' or '0' flow (all coerce to 0).
+    # Actions trust, Forgejo runs this base copy without approval, and the job
+    # would execute the PR's checker as root. Fork and AGit PRs therefore skip
+    # this job. Forgejo counts the skip as a pass, so the `same-repo-pr` job fails
+    # these PRs instead.
+    # An AGit PR names this repository as its head repository; only its `flow` of 1
+    # tells it from a branch PR, which has 0. Keep toJSON: a bare flow == 0 also
+    # admits a missing, null, '' or '0' flow.
     if: github.event.pull_request.head.repo.full_name == github.repository && toJSON(github.event.pull_request.flow) == '0'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -29,11 +26,11 @@ jobs:
         with:
           # Fetches every branch, so validation finds the base without a fetch.
           fetch-depth: 0
-          # The validation step executes the PR's helper; do not persist its token.
+          # The validation step runs the PR's checker, which could read a persisted token.
           persist-credentials: false
 
-      # In both scripts below, pass attacker-controllable event fields through
-      # env. Interpolating them directly into run can inject shell commands.
+      # Pass attacker-controllable event fields through env. Interpolating them
+      # directly into run can inject shell commands.
       - name: Read the current pull request
         # Reruns can replay stale metadata, so read the current pull request;
         # validation still uses this run's event head.
@@ -80,8 +77,6 @@ jobs:
           '
 
       - name: Validate commit title and subjects
-        # Validate the messages a merge places on the target branch; the
-        # repository's merge settings decide which merge methods apply.
         shell: bash
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -89,10 +84,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Forgejo's runner exports credentials to every step: the job token,
-          # the Actions runtime and OIDC request tokens, and a cache URL whose
-          # run key authenticates to the cache proxy. The PR's checker still
-          # executes here; keep these credentials out of its environment.
+          # The PR's checker runs below and must not see the credentials that Forgejo's
+          # runner exports to every step. The cache URL holds one too: its run key.
           unset GITHUB_TOKEN FORGEJO_TOKEN ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN ACTIONS_CACHE_URL
 
           case "$HEAD_SHA" in
@@ -126,7 +119,8 @@ jobs:
           check_title "" 'PR title check failed'
           check_title " (#${PR_NUMBER})" 'default squash subject check failed'
 
-          # Forgejo allows branch names that start with "-", which --branch rejects.
+          # Check the full ref: Forgejo allows branch names that start with "-", which
+          # `git check-ref-format --branch` rejects.
           git check-ref-format "refs/heads/${base_ref}"
           from=$(git rev-parse "refs/remotes/origin/${base_ref}^{commit}")
 

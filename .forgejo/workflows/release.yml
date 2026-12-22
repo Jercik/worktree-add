@@ -8,7 +8,7 @@ on:
 
 concurrency:
   group: ${{ github.repository }}-release-forgejo
-  # Never cancel: runs queue, so a run never deletes the draft of a run still publishing.
+  # Runs must queue: an overlapping run could delete the draft another is still publishing.
   cancel-in-progress: false
 
 env:
@@ -61,7 +61,7 @@ jobs:
             const manifest = metadata.workspace_root + "/Cargo.toml";
             const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
             if (rootPackage === undefined) {
-              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The release workflow versions and builds the root package, so there is nothing to release.");
               process.exit(1);
             }
             const settings = rootPackage.metadata?.j4k;
@@ -121,7 +121,7 @@ jobs:
             return 0;
           }
 
-          function validateReleaseIdentity(release, tag) {
+          function validateReleaseTagAndDraft(release, tag) {
             if (typeof release?.draft !== "boolean") {
               throw new Error("The release API did not return a boolean draft field for " + tag + ".");
             }
@@ -132,38 +132,31 @@ jobs:
 
 
           function parseRemoteRefs(output) {
-            const branches = [];
-            const versionTags = [];
-            for (const line of output.split("\n")) {
-              if (!line) continue;
+            return output.split("\n").filter(Boolean).map((line) => {
               const [object, ref, extra] = line.split("\t");
               if (!ref) fail("git ls-remote printed a line without a ref: " + line);
-              if (ref.startsWith("refs/heads/")) {
-                branches.push({ ref, object, extra });
-              } else if (ref.startsWith("refs/tags/v")) {
-                versionTags.push({ tag: ref.slice("refs/tags/".length), object });
-              }
-            }
+              return { object, ref, extra };
+            });
+          }
 
-            function branchTip(ref, commit) {
-              const matches = branches.filter((branch) => branch.ref === ref);
-              const [row] = matches;
-              if (!row) return { problem: "git ls-remote returned no record for " + ref + "." };
-              if (matches.length > 1) return { problem: "git ls-remote returned multiple records for " + ref + "." };
-              const sha = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u;
-              if (!sha.test(commit)) return { problem: "The release commit ID is missing or malformed." };
-              if (row.extra !== undefined) {
-                return { problem: "git ls-remote returned extra fields for " + ref + " (expected a " + commit.length + "-character lowercase hex object ID)." };
-              }
-              if (row.object.length !== commit.length) {
-                return { problem: "git ls-remote returned an object ID of the wrong length for " + ref + " (expected " + commit.length + " characters)." };
-              }
-              if (!sha.test(row.object)) {
-                return { problem: "git ls-remote returned non-lowercase or non-hex object ID characters for " + ref + " (expected a " + commit.length + "-character lowercase hex object ID)." };
-              }
-              return { tip: row.object };
+          function tagObjects(refs) {
+            const prefix = "refs/tags/";
+            return refs.filter(({ ref }) => ref.startsWith(prefix)).map(({ ref, object }) => ({ tag: ref.slice(prefix.length), object }));
+          }
+
+          function branchTip(refs, branch, commit) {
+            if (!branch.startsWith("refs/heads/")) throw new Error(branch + " is not a branch.");
+            const matches = refs.filter(({ ref }) => ref === branch);
+            if (matches.length === 0) throw new Error("git ls-remote returned no record for " + branch + ".");
+            if (matches.length > 1) throw new Error("git ls-remote returned multiple records for " + branch + ".");
+            const [{ object, extra }] = matches;
+            if (extra !== undefined) {
+              throw new Error("git ls-remote returned extra fields for " + branch + " (expected exactly two tab-separated fields: object ID and ref).");
             }
-            return { branchTip, versionTags };
+            if (object.length !== commit.length || !/^[a-f0-9]+$/u.test(object)) {
+              throw new Error("git ls-remote returned an invalid object ID for " + branch + ". Expected " + commit.length + " characters using only 0-9 and a-f.");
+            }
+            return object;
           }
 
           async function readRelease(tag) {
@@ -188,8 +181,9 @@ jobs:
 
           const prereleases = [];
           let highest;
-          const { versionTags, branchTip } = parseRemoteRefs(required("REMOTE_REFS"));
-          for (const { tag } of versionTags) {
+          const remoteRefs = parseRemoteRefs(required("REMOTE_REFS"));
+          for (const { tag } of tagObjects(remoteRefs)) {
+            if (!tag.startsWith("v")) continue;
             const tagged = parseVersion(tag.slice(1));
             if (tagged === undefined) {
               const match = /^v([^-]+)-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u.exec(tag);
@@ -227,26 +221,27 @@ jobs:
               fail(tag + " is tagged but has no release. Publish a release for the tag, or raise the version in Cargo.toml above " + version + ".");
             }
             if (release.status !== 200) {
-              fail("Reading the release for " + tag + " answered HTTP " + release.status + ".");
+              fail("The release API returned HTTP " + release.status + " for tag " + tag + ".");
             }
             try {
-              validateReleaseIdentity(release.body, tag);
+              validateReleaseTagAndDraft(release.body, tag);
             } catch (error) {
               fail(error.message);
             }
             if (release.body.draft) {
               fail(tag + " is tagged but its release is not published (draft: " + JSON.stringify(release.body.draft) + "). Publish it, or raise the version in Cargo.toml above " + version + ".");
             }
-            const npmNote = process.env.PUBLISHES_NPM === "true"
-              ? " npm publication depends on the registry check."
-              : "";
-            console.log(tag + " is already published on Forgejo." + npmNote);
-            const commit = process.env.GITHUB_SHA;
-            const { tip, problem } = branchTip(process.env.GITHUB_REF, commit);
-            if (problem) {
-              console.warn("Keeping checks enabled: " + problem);
-            } else if (tip !== commit) {
-              console.log("Skipping lint and Cargo tests for " + commit + ": branch tip is " + tip + ".");
+            console.log(tag + " is already published on Forgejo.");
+            const branch = required("GITHUB_REF");
+            const commit = required("GITHUB_SHA");
+            let tip;
+            try {
+              tip = branchTip(remoteRefs, branch, commit);
+            } catch (error) {
+              console.warn("Keeping checks enabled: " + error.message);
+            }
+            if (tip !== undefined && tip !== commit) {
+              console.log("Skipping checks for " + commit + ": branch tip is " + tip + ".");
               appendFileSync(outputFile, "skip_checks=true\n");
             }
           } else {
@@ -281,7 +276,7 @@ jobs:
           TEST_VERIFIED: ${{ needs.test.outputs.verified }}
         run: |
           if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
-            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether the corresponding lint or test job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
+            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether its job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
             exit 1
           fi
 
@@ -333,7 +328,7 @@ jobs:
             const manifest = metadata.workspace_root + "/Cargo.toml";
             const rootPackage = metadata.packages.find((candidate) => candidate.manifest_path === manifest);
             if (rootPackage === undefined) {
-              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The Forge release versions and builds the root package, so there is nothing to release.");
+              console.error("::error::The root Cargo.toml is a virtual workspace with no [package]. The release workflow versions and builds the root package, so there is nothing to release.");
               process.exit(1);
             }
             const settings = rootPackage.metadata?.j4k;
@@ -548,8 +543,7 @@ jobs:
             archive="$stem.tar.gz"
             tar -czf "$assets/$archive" -C "$TARGET_DIRECTORY/$target/release" -- "${binaries[@]}"
             if [[ "$target" != aarch64-apple-darwin ]]; then
-              digest="$(sha256sum < "$assets/$archive")"
-              printf '%s  ./%s/%s\n' "${digest%% *}" "$stem" "$archive" >> "$assets/sha256sums.txt"
+              (cd "$assets" && sha256sum "$archive" >> sha256sums.txt)
             fi
           done
           echo "directory=$assets" >> "$GITHUB_OUTPUT"
@@ -573,7 +567,7 @@ jobs:
             node --input-type=module - "$1" "$2" "${3:-lookup}" <<'EOF'
           import { readFileSync } from "node:fs";
 
-          function validateReleaseIdentity(release, tag) {
+          function validateReleaseTagAndDraft(release, tag) {
             if (typeof release?.draft !== "boolean") {
               throw new Error("The release API did not return a boolean draft field for " + tag + ".");
             }
@@ -592,7 +586,7 @@ jobs:
             } catch {
               throw new Error("The release API returned invalid JSON for " + tag + ".");
             }
-            validateReleaseIdentity(release, tag);
+            validateReleaseTagAndDraft(release, tag);
             if (!release.id) {
               throw new Error("The release API did not return a valid release ID for " + tag + ".");
             }
@@ -617,7 +611,7 @@ jobs:
           EOF
           }
           refuse() {
-            echo "::error::$1 answered HTTP $2: $(head -c 2000 "$body")"
+            echo "::error::$1 failed. The release API returned HTTP $2: $(head -c 2000 "$body")"
             exit 1
           }
           status="$(request "$api/tags/$tag")"
