@@ -51,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "A manual review can cancel the pull request's active run and never updates its Review check. Select main. Enter the number of an open pull request without a # prefix or leading zeros (for example, 123). Fork pull requests are not reviewed."
+        description: "A manual review can cancel the pull request's active run and never updates its Review check. Select main. Enter the number of an open pull request without a # prefix or leading zeros (for example, 123). Fork and AGit pull requests are not reviewed."
         required: true
         type: string
 

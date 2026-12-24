@@ -1,0 +1,50 @@
+---
+# Generated file. Regeneration overwrites direct edits; edit the source template instead.
+# Enrollment: every Rust-only repository with managed Cargo checks.
+name: Cargo audit
+
+on:
+  schedule:
+    - cron: "17 10 * * *"
+  workflow_dispatch:
+
+jobs:
+  audit:
+    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          version=0.23.0
+          release="cargo-audit-x86_64-unknown-linux-musl-v$version"
+          curl --fail --silent --show-error --location \
+            "https://code.j4k.dev/api/packages/j4k-oss/generic/cargo-audit/$version/$release.tgz" \
+            --output "$release.tgz"
+          printf '%s  %s\n' 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811 "$release.tgz" | sha256sum --check
+          tar -xzf "$release.tgz" --strip-components=1 "$release/cargo-audit"
+
+      - name: Audit locked dependencies against current RustSec advisories
+        run: |
+          set -eu
+          checkout="$(pwd -P)"
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "${scratch:?}"' EXIT
+          cd "$scratch"
+          "$RUNNER_TEMP/cargo-audit" audit update-db --db "$scratch/db" \
+            --url https://code.j4k.dev/j4k-oss/rustsec--advisory-db
+
+          failed=0
+          set -- 'Cargo.lock'
+          for lockfile in "$@"; do
+            printf 'Auditing %s\n' "$lockfile"
+            "$RUNNER_TEMP/cargo-audit" audit --no-fetch --no-yanked --db "$scratch/db" --file "$checkout/$lockfile" || failed=1
+          done
+          exit "$failed"

@@ -85,3 +85,14 @@ If `repoq` is missing, report that instead of installing it or using `npx`.
 Run `cargo update` from inside the Cargo project you intend to upgrade. It updates the whole workspace's `Cargo.lock` within the existing SemVer ranges, even from a member directory. Use `cargo update -p <package>` for a specific dependency. Edit `Cargo.toml` only to change the range itself, such as bumping `serde = "1.0"` to `serde = "2.0"`.
 
 With Cargo's default caret requirements, `"0.12"` allows `0.12.x` but not `0.13.0`, and `"0.0.3"` excludes even `0.0.4`.
+
+# Rule: Make Rust Failures Visible
+
+- Outside tests, replace `.unwrap()` with `?`, or with `.expect("...")` stating why the value must exist. A bare `.unwrap()` is fine on a literal known to be valid, such as a fixed regex, and on a mutex `lock()`.
+- For a position that comes from input, use `.get()`, `split_once` or a slice pattern. Index directly only where the surrounding code guarantees the bounds. A `&str` range must also fall on character boundaries.
+- Match enums defined in the same repository without a catch-all arm, so a new variant fails to compile until each match handles it. Rust still requires a catch-all for a `#[non_exhaustive]` enum from another crate.
+- Return an error enum when a caller handles some failures differently from others. When every failure is only reported, use `anyhow` with `.context("...")` naming the file, URL or command involved. Where the repository root has `scripts/build-native-executables.ts`, no crate in the root Cargo workspace can use third-party crates, so put that detail in a standard library error.
+
+# Rule: Isolate Unsafe Rust
+
+Before writing `unsafe`, look for a safe standard library or crate API. If none fits, isolate the unsafe code in a small module and allow it there with `#![allow(unsafe_code, reason = "...")]`. The managed Clippy checks, where a repository has them, reject unsafe code that no `allow` covers. If `Cargo.toml` sets `unsafe_code = "forbid"`, no `allow` can override it. Ask the user before lowering that level.

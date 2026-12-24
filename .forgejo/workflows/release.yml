@@ -206,7 +206,7 @@ jobs:
             const minimum = outstanding[0].version.join(".");
             const tags = outstanding.map((entry) => entry.tag).join(", ");
             fail("No stable tag covers these prereleases: " + tags + ". " +
-              "If a stable release at v" + minimum + " or above is already published, restore its tag. Then rerun with Cargo.toml at the highest stable tag's version to finish with nothing released, or at a higher version to publish a new release. " +
+              "If a stable release at v" + minimum + " or above is already published, restore its tag. Then rerun with Cargo.toml at the highest stable tag's version to finish without creating a release, or at a higher version to publish a new release. " +
               "Otherwise, temporarily move the listed tags outside the v* namespace, then run the release with Cargo.toml at " + minimum + " or above. Restore the prerelease tags once the stable release is published.");
           }
 
@@ -276,7 +276,7 @@ jobs:
           TEST_VERIFIED: ${{ needs.test.outputs.verified }}
         run: |
           if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
-            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether its job ran. If the output definitions don't match what release.yml expects, regenerate these workflows together."
+            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether its job ran. If the output definitions don't match what release.yml expects, run the generator named in your environment's “Managed checkout repair” instructions with --path . --fix from the checkout root. If you lack the instructions or the tool, ask a maintainer to regenerate the managed files."
             exit 1
           fi
 
