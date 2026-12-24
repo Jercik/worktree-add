@@ -1,4 +1,4 @@
-use std::{fs, path::Path, process::Command};
+use std::{fmt, fs, path::Path, process::Command};
 
 use anyhow::{Result, bail};
 use serde_json::Value;
@@ -10,6 +10,30 @@ pub(super) enum Manager {
     Yarn,
     Bun,
     Deno,
+}
+
+pub(super) struct CommandLine {
+    pub(super) program: &'static str,
+    pub(super) args: Vec<&'static str>,
+}
+
+impl CommandLine {
+    fn new(program: &'static str, args: impl Into<Vec<&'static str>>) -> Self {
+        Self {
+            program,
+            args: args.into(),
+        }
+    }
+}
+
+impl fmt::Display for CommandLine {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.program)?;
+        for arg in &self.args {
+            write!(formatter, " {arg}")?;
+        }
+        Ok(())
+    }
 }
 
 const LOCKFILES: &[(&str, &str)] = &[
@@ -43,18 +67,21 @@ fn recognized_name(name: &str) -> Result<Option<Manager>> {
 }
 
 fn declared_name(manifest: &Value) -> Option<&str> {
-    if let Some(declaration) = manifest["packageManager"].as_str() {
+    if let Some(declaration) = manifest.get("packageManager").and_then(Value::as_str) {
         return declaration
             .strip_prefix('^')
             .unwrap_or(declaration)
             .split('@')
             .next();
     }
-    let engine = &manifest["devEngines"]["packageManager"];
-    if !engine["version"].is_null() && !engine["version"].is_string() {
+    let engine = manifest.get("devEngines")?.get("packageManager")?;
+    if engine
+        .get("version")
+        .is_some_and(|version| !version.is_null() && !version.is_string())
+    {
         return None;
     }
-    engine["name"].as_str()
+    engine.get("name")?.as_str()
 }
 
 pub(super) fn detect(cwd: &Path) -> Result<Manager> {
@@ -80,24 +107,24 @@ pub(super) fn detect(cwd: &Path) -> Result<Manager> {
 }
 
 impl Manager {
-    pub(super) fn install(self, cwd: &Path) -> &'static [&'static str] {
+    pub(super) fn install(self, cwd: &Path) -> CommandLine {
         match self {
-            Self::Npm if cwd.join("package-lock.json").exists() => &["npm", "ci"],
-            Self::Npm => &["npm", "install"],
-            Self::Pnpm => &["pnpm", "install", "--frozen-lockfile"],
-            Self::Yarn if modern_yarn(cwd) => &["yarn", "install", "--immutable"],
-            Self::Yarn => &["yarn", "install", "--frozen-lockfile"],
-            Self::Bun => &["bun", "install", "--frozen-lockfile"],
-            Self::Deno => &["deno", "install", "--frozen"],
+            Self::Npm if cwd.join("package-lock.json").exists() => CommandLine::new("npm", ["ci"]),
+            Self::Npm => CommandLine::new("npm", ["install"]),
+            Self::Pnpm => CommandLine::new("pnpm", ["install", "--frozen-lockfile"]),
+            Self::Yarn if modern_yarn(cwd) => CommandLine::new("yarn", ["install", "--immutable"]),
+            Self::Yarn => CommandLine::new("yarn", ["install", "--frozen-lockfile"]),
+            Self::Bun => CommandLine::new("bun", ["install", "--frozen-lockfile"]),
+            Self::Deno => CommandLine::new("deno", ["install", "--frozen"]),
         }
     }
 
-    pub(super) fn next(self, arg: &'static str) -> Vec<&'static str> {
+    pub(super) fn next(self, arg: &'static str) -> CommandLine {
         match self {
-            Self::Pnpm => vec!["pnpm", "exec", "next", arg],
-            Self::Yarn => vec!["yarn", "next", arg],
-            Self::Bun => vec!["bun", "x", "next", arg],
-            Self::Npm | Self::Deno => vec!["npx", "next", arg],
+            Self::Pnpm => CommandLine::new("pnpm", ["exec", "next", arg]),
+            Self::Yarn => CommandLine::new("yarn", ["next", arg]),
+            Self::Bun => CommandLine::new("bun", ["x", "next", arg]),
+            Self::Npm | Self::Deno => CommandLine::new("npx", ["next", arg]),
         }
     }
 }

@@ -142,12 +142,17 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
-    let output = raw(cwd, args)?;
-    if output.status.code() == Some(1) {
+    let mut git = command(cwd);
+    git.args(args);
+    let output = git.output();
+    if output
+        .as_ref()
+        .is_ok_and(|output| output.status.code() == Some(1))
+    {
         return Ok(None);
     }
     Ok(Some(
-        String::from_utf8(check_output(output, args[0])?)?
+        String::from_utf8(checked_command(&git, output)?)?
             .trim_end()
             .to_owned(),
     ))

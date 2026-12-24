@@ -276,7 +276,7 @@ jobs:
           TEST_VERIFIED: ${{ needs.test.outputs.verified }}
         run: |
           if [ "$LINT_VERIFIED" != true ] || [ "$TEST_VERIFIED" != true ]; then
-            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether its job ran. If the output definitions don't match what release.yml expects, run the generator named in your environment's “Managed checkout repair” instructions with --path . --fix from the checkout root. If you lack the instructions or the tool, ask a maintainer to regenerate the managed files."
+            echo "::error::lint.yml and test.yml must return verified='true' (lint: '${LINT_VERIFIED}', test: '${TEST_VERIFIED}'). For each empty verdict, check whether its job ran. If the output definitions don't match what release.yml expects, follow the “Managed checkout repair” procedure in your environment to regenerate the managed files. If you lack the procedure or its generator, ask a maintainer to regenerate them."
             exit 1
           fi
 

@@ -32,10 +32,12 @@ fn oid(value: &str) -> bool {
 }
 
 fn alias_key(path: &str) -> Result<String> {
-    static IGNORABLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\p{Default_Ignorable_Code_Point}").unwrap());
-    static ADMIN: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(?:\.git|git~[0-9])(?:[. ]*|:.*)$").unwrap());
+    static IGNORABLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\p{Default_Ignorable_Code_Point}").expect("the pattern is a valid literal")
+    });
+    static ADMIN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:\.git|git~[0-9])(?:[. ]*|:.*)$").expect("the pattern is a valid literal")
+    });
 
     let normalized = path.nfkc().collect::<String>();
     let key = IGNORABLE
@@ -304,7 +306,11 @@ fn publish(
     }
     let mut groups = BTreeMap::<String, Vec<(Entry, PathBuf)>>::new();
     for (entry, file) in checked {
-        let top = entry.path.split('/').next().unwrap().to_owned();
+        let top = entry
+            .path
+            .split_once('/')
+            .map_or(entry.path.as_str(), |(top, _)| top)
+            .to_owned();
         groups.entry(top).or_default().push((entry, file));
     }
     let mut published = Vec::new();
@@ -314,7 +320,10 @@ fn publish(
             .iter()
             .try_for_each(|(entry, snapshot)| -> io::Result<()> {
                 let path = tree.join(&entry.path);
-                fs::create_dir_all(path.parent().unwrap())?;
+                fs::create_dir_all(
+                    path.parent()
+                        .expect("a path joined under the staging tree has a parent"),
+                )?;
                 fs::hard_link(snapshot, path)
             });
         // clonefile publishes a whole top-level name without following or replacing it.

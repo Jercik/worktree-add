@@ -6,23 +6,22 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::{Logger, check_interrupted, process};
-use manager::detect;
+use manager::{CommandLine, detect};
 
-fn command(cwd: &Path, words: &[&str]) -> Command {
-    let mut command = Command::new(words[0]);
-    command.current_dir(cwd).args(&words[1..]);
+fn command(cwd: &Path, line: &CommandLine) -> Command {
+    let mut command = Command::new(line.program);
+    command.current_dir(cwd).args(&line.args);
     command
 }
 
-fn execute(cwd: &Path, words: &[&str]) -> Result<()> {
-    let status = process::status(&mut command(cwd, words))
-        .with_context(|| format!("Failed to run {}", words.join(" ")))?;
+fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
+    let status = process::status(&mut command(cwd, line))
+        .with_context(|| format!("Failed to run {line}"))?;
     check_interrupted()?;
     if !status.success() {
-        let display = words.join(" ");
         match status.code() {
-            Some(code) => bail!("Command \"{display}\" exited with code {code}."),
-            None => bail!("Command \"{display}\" terminated unexpectedly ({status})."),
+            Some(code) => bail!("Command \"{line}\" exited with code {code}."),
+            None => bail!("Command \"{line}\" terminated unexpectedly ({status})."),
         }
     }
     Ok(())
@@ -37,11 +36,11 @@ fn is_next_app(cwd: &Path) -> Result<bool> {
     };
     let pkg: Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("Invalid manifest {}", path.display()))?;
-    let mut next = &pkg["dependencies"]["next"];
-    if next.is_null() {
-        next = &pkg["devDependencies"]["next"];
-    }
-    if next.as_str().is_none_or(str::is_empty) {
+    let next = ["dependencies", "devDependencies"]
+        .into_iter()
+        .filter_map(|section| pkg.get(section)?.get("next"))
+        .find(|version| !version.is_null());
+    if next.and_then(Value::as_str).is_none_or(str::is_empty) {
         return Ok(false);
     }
     for route in ["app", "pages", "src/app", "src/pages"] {
@@ -81,20 +80,20 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     let manager = detect(destination)?;
     let install = manager.install(destination);
     check_interrupted()?;
-    log.step(format!("Running {} …", install.join(" ")));
-    execute(destination, install)?;
+    log.step(format!("Running {install} …"));
+    execute(destination, &install)?;
     if !is_next_app(destination)? {
         return Ok(());
     }
     log.step("Checking Next.js CLI typegen support …");
     let manager = detect(destination)?;
     let help = manager.next("--help");
-    log.step(format!("Running {} …", help.join(" ")));
+    log.step(format!("Running {help} …"));
     let output = process::output(command(destination, &help).stdin(std::process::Stdio::null()));
     check_interrupted()?;
     if output.is_ok_and(|output| output.status.success() && offers_typegen(&output.stdout)) {
         let typegen = manager.next("typegen");
-        log.step(format!("Running {} …", typegen.join(" ")));
+        log.step(format!("Running {typegen} …"));
         execute(destination, &typegen)?;
     } else {
         log.warn(

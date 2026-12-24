@@ -35,7 +35,7 @@ fn generated(path: &[u8]) -> bool {
         .strip_suffix(b"/")
         .unwrap_or(path)
         .rsplit(|&byte| byte == b'/');
-    let name = parts.next().unwrap();
+    let name = parts.next().expect("splitting yields at least one piece");
     name.ends_with(b".tsbuildinfo")
         || (path.ends_with(b"/") && GENERATED_DIRS.contains(&name))
         || parts.any(|part| GENERATED_DIRS.contains(&part))
@@ -50,7 +50,7 @@ fn display_path(bytes: &[u8]) -> String {
         if (b' '..=b'~').contains(&byte) && !matches!(byte, b'"' | b'\\') {
             quoted.push(char::from(byte));
         } else {
-            write!(quoted, "\\{byte:03o}").unwrap();
+            write!(quoted, "\\{byte:03o}").expect("writing to a String cannot fail");
         }
     }
     quoted.push('"');
@@ -81,7 +81,9 @@ fn nested_root<'a>(
     known: &mut HashMap<Vec<u8>, bool>,
 ) -> Result<Option<&'a [u8]>> {
     for (end, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
-        let prefix = &path[..end];
+        let prefix = path
+            .get(..end)
+            .expect("a separator position lies within the path");
         let nested = if let Some(&answer) = known.get(prefix) {
             answer
         } else {

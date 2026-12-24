@@ -1,14 +1,21 @@
 use std::io::{self, Read};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, mpsc};
+use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-static ON_INTERRUPT: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+type Cancel = Box<dyn FnOnce() + Send>;
+
+static ON_INTERRUPT: Mutex<Option<Cancel>> = Mutex::new(None);
+
+// One `Option` cannot be left half-updated, so a poisoned lock is still usable.
+fn on_interrupt() -> MutexGuard<'static, Option<Cancel>> {
+    ON_INTERRUPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn cancel_active_wait() {
-    if let Some(cancel) = ON_INTERRUPT.lock().unwrap().take() {
+    if let Some(cancel) = on_interrupt().take() {
         cancel();
     }
 }
@@ -60,7 +67,7 @@ struct InterruptRegistration;
 
 impl InterruptRegistration {
     fn new(cancel: impl FnOnce() + Send + 'static) -> Self {
-        let mut current = ON_INTERRUPT.lock().unwrap();
+        let mut current = on_interrupt();
         if interrupted() {
             cancel();
         } else {
@@ -72,7 +79,7 @@ impl InterruptRegistration {
 
 impl Drop for InterruptRegistration {
     fn drop(&mut self) {
-        ON_INTERRUPT.lock().unwrap().take();
+        on_interrupt().take();
     }
 }
 
@@ -112,7 +119,10 @@ fn read_streams(
         (Some(stdout), Some(stderr)) => thread::scope(|scope| {
             let stderr = scope.spawn(|| read_all(stderr));
             let stdout = read_all(stdout)?;
-            Ok((stdout, stderr.join().unwrap()?))
+            Ok((
+                stdout,
+                stderr.join().expect("reading a stream does not panic")?,
+            ))
         }),
         (Some(stdout), None) => Ok((read_all(stdout)?, Vec::new())),
         (None, Some(stderr)) => Ok((Vec::new(), read_all(stderr)?)),

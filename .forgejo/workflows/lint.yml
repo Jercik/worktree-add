@@ -105,8 +105,12 @@ jobs:
 
       - name: Clippy (default features)
         run: cargo clippy --workspace --locked --all-targets -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+      - name: Clippy (shipped code, default features)
+        run: cargo clippy --workspace --locked -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
       - name: Clippy (all features)
         run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+      - name: Clippy (shipped code, all features)
+        run: cargo clippy --workspace --locked --all-features -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
 
       - name: Record the verdict
         id: verdict

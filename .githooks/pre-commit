@@ -132,5 +132,7 @@ git --git-dir="$git_common_dir" -c worktree.useRelativePaths=false -c core.hooks
   cargo fmt --all --check
   # Shared Cargo fingerprints can mark another checkout's older, different source as fresh.
   cargo clippy --workspace --locked --target-dir ../target --config 'build.build-dir="../target"' --all-targets -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+  cargo clippy --workspace --locked --target-dir ../target --config 'build.build-dir="../target"' -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
   cargo clippy --workspace --locked --target-dir ../target --config 'build.build-dir="../target"' --all-targets --all-features -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+  cargo clippy --workspace --locked --target-dir ../target --config 'build.build-dir="../target"' --all-features -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
 )
