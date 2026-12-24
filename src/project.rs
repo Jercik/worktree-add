@@ -1,6 +1,6 @@
 mod manager;
 
-use std::{fs, io, path::Path, process::Command};
+use std::{fs, io, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -8,15 +8,9 @@ use serde_json::Value;
 use crate::{Logger, check_interrupted, process};
 use manager::{CommandLine, detect};
 
-fn command(cwd: &Path, line: &CommandLine) -> Command {
-    let mut command = Command::new(line.program);
-    command.current_dir(cwd).args(&line.args);
-    command
-}
-
 fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
-    let status = process::status(&mut command(cwd, line))
-        .with_context(|| format!("Failed to run {line}"))?;
+    let status =
+        process::status(&mut line.command(cwd)).with_context(|| format!("Failed to run {line}"))?;
     check_interrupted()?;
     if !status.success() {
         match status.code() {
@@ -89,7 +83,7 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     let manager = detect(destination)?;
     let help = manager.next("--help");
     log.step(format!("Running {help} …"));
-    let output = process::output(command(destination, &help).stdin(std::process::Stdio::null()));
+    let output = process::output(help.command(destination).stdin(std::process::Stdio::null()));
     check_interrupted()?;
     if output.is_ok_and(|output| output.status.success() && offers_typegen(&output.stdout)) {
         let typegen = manager.next("typegen");

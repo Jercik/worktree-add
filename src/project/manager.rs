@@ -13,8 +13,8 @@ pub(super) enum Manager {
 }
 
 pub(super) struct CommandLine {
-    pub(super) program: &'static str,
-    pub(super) args: Vec<&'static str>,
+    program: &'static str,
+    args: Vec<&'static str>,
 }
 
 impl CommandLine {
@@ -23,6 +23,12 @@ impl CommandLine {
             program,
             args: args.into(),
         }
+    }
+
+    pub(super) fn command(&self, cwd: &Path) -> Command {
+        let mut command = Command::new(self.program);
+        command.current_dir(cwd).args(&self.args);
+        command
     }
 }
 

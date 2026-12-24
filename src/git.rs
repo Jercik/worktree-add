@@ -94,10 +94,9 @@ fn arguments(command: &Command) -> String {
         .join(" ")
 }
 
-fn checked_command(command: &Command, output: std::io::Result<Output>) -> Result<Vec<u8>> {
-    let output = output.context("Could not run git")?;
+fn operation(command: &Command) -> String {
     let mut args = command.get_args();
-    let operation = loop {
+    let name = loop {
         match args.next() {
             Some(arg) if arg == "-c" => {
                 args.next();
@@ -106,15 +105,16 @@ fn checked_command(command: &Command, output: std::io::Result<Output>) -> Result
             None => break "command".into(),
         }
     };
-    if matches!(operation.as_ref(), "worktree" | "hook")
+    if matches!(name.as_ref(), "worktree" | "hook")
         && let Some(subcommand) = args.next()
     {
-        return check_output(
-            output,
-            &format!("{operation} {}", subcommand.to_string_lossy()),
-        );
+        return format!("{name} {}", subcommand.to_string_lossy());
     }
-    check_output(output, &operation)
+    name.into_owned()
+}
+
+fn checked_command(command: &Command, output: std::io::Result<Output>) -> Result<Vec<u8>> {
+    check_output(output.context("Could not run git")?, &operation(command))
 }
 
 pub(crate) fn interruptible_output(command: &mut Command) -> Result<Vec<u8>> {
@@ -144,15 +144,12 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String> {
 fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
     let mut git = command(cwd);
     git.args(args);
-    let output = git.output();
-    if output
-        .as_ref()
-        .is_ok_and(|output| output.status.code() == Some(1))
-    {
+    let output = git.output().context("Could not run git")?;
+    if output.status.code() == Some(1) {
         return Ok(None);
     }
     Ok(Some(
-        String::from_utf8(checked_command(&git, output)?)?
+        String::from_utf8(check_output(output, &operation(&git))?)?
             .trim_end()
             .to_owned(),
     ))
