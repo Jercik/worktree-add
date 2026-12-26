@@ -179,3 +179,126 @@ fn a_remote_ref_with_a_matching_suffix_is_not_the_requested_branch() {
         "current checkout"
     );
 }
+
+#[test]
+fn rollback_preserves_edits_between_branch_creation_and_the_config_snapshot() {
+    let fixture = Repo::new();
+    super::executable(
+        &fixture,
+        "git",
+        r#"export PATH=${PATH#*:}
+git "$@" || exit $?
+if [ "$1" = branch ] && git show-ref --verify --quiet refs/heads/topic; then
+    git config branch.topic.rebase true
+fi"#,
+    );
+    fixture.hook(r#"touch "$HOME/checkout-attempted"; exit 41"#);
+    fixture.run(&["topic", "--no-copy", "--no-setup"], 1);
+    assert!(fixture.sandbox.path().join("checkout-attempted").is_file());
+    assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
+    assert_eq!(fixture.git(&["config", "branch.topic.rebase"]), "true");
+}
+
+#[test]
+fn rollback_restores_tracking_inherited_from_head() {
+    check_inherited_tracking_rollback("origin");
+}
+
+#[test]
+fn rollback_restores_rebase_for_an_inherited_dot_remote() {
+    check_inherited_tracking_rollback(".");
+}
+
+fn inherited_tracking(remote: &str) -> Repo {
+    let fixture = Repo::new();
+    fixture.git(&["config", "branch.main.remote", remote]);
+    fixture.git(&["config", "branch.main.merge", "refs/heads/base"]);
+    fixture.git(&["config", "branch.autoSetupMerge", "inherit"]);
+    fixture.git(&["config", "branch.autoSetupRebase", "remote"]);
+    fixture.git(&["config", "branch.topic.remote", "previous"]);
+    fixture.git(&["config", "branch.topic.rebase", "false"]);
+    fixture
+}
+
+fn check_inherited_tracking_rollback(remote: &str) {
+    let fixture = inherited_tracking(remote);
+    fixture.hook(
+        r#"{
+        git config branch.topic.remote
+        git config branch.topic.merge
+        git config branch.topic.rebase
+    } > "$HOME/tracking"
+    exit 41"#,
+    );
+    let output = fixture.run(&["topic", "--no-copy", "--no-setup"], 1);
+    let tracking = fs::read_to_string(fixture.sandbox.path().join("tracking"))
+        .unwrap_or_else(|e| panic!("{e}: {output:?}"));
+    assert_eq!(tracking, format!("{remote}\nrefs/heads/base\ntrue\n"));
+    assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
+    assert_eq!(fixture.git(&["config", "branch.topic.remote"]), "previous");
+    assert_eq!(fixture.git(&["config", "branch.topic.rebase"]), "false");
+    assert_eq!(
+        fixture
+            .git(&["config", "--get-regexp", r"^branch\.topic\."])
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn incompatible_inherited_merge_refs_fail_before_branch_creation() {
+    let fixture = inherited_tracking("origin");
+    fixture.git(&["config", "--add", "branch.main.merge", "refs/heads/another"]);
+    let destination = fixture.sandbox.path().join("sample project-topic");
+    fs::create_dir(&destination).unwrap();
+    let sentinel = destination.join("keep");
+    fs::write(&sentinel, "keep").unwrap();
+    let output = fixture.run(&["topic", "--yes", "--no-copy", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("multiple upstream branches"),
+        "{output:?}"
+    );
+    assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
+}
+
+#[test]
+fn preview_checks_tracking_before_recommending_a_checkout() {
+    let fixture = inherited_tracking("origin");
+    fixture.git(&["config", "--add", "branch.main.merge", "refs/heads/another"]);
+    let output = fixture.run(&["topic", "--dry-run"], 1);
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("multiple upstream branches"),
+        "{output:?}"
+    );
+    assert!(!diagnostic.contains("Equivalent checkout:"), "{output:?}");
+}
+
+#[test]
+fn rollback_restores_the_original_merge_target_under_a_remapped_origin() {
+    let fixture = Repo::new();
+    fixture.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    fixture.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/team/*:refs/remotes/origin/*",
+    ]);
+    fixture.git(&["config", "branch.topic.merge", "refs/heads/old"]);
+    fixture.hook(
+        r#"git config branch.topic.merge > "$HOME/merge"
+    exit 41"#,
+    );
+    let output = fixture.run(&["topic", "--no-copy", "--no-setup"], 1);
+    assert_eq!(
+        fs::read_to_string(fixture.sandbox.path().join("merge"))
+            .unwrap_or_else(|e| panic!("{e}: {output:?}")),
+        "refs/heads/team/topic\n"
+    );
+    assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
+    assert_eq!(
+        fixture.git(&["config", "--get-all", "branch.topic.merge"]),
+        "refs/heads/old"
+    );
+}

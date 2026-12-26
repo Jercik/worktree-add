@@ -111,7 +111,8 @@ test "$#" -eq 3
 test "$1" = '-a'
 case "$2" in
     'Example Editor') printf '%s\n' 'launched' > "$3/editor" ;;
-    *) printf '%s\n' 'not installed' >&2; exit 1 ;;
+    'Missing --flag') printf '%s\n' 'not installed' >&2; exit 1 ;;
+    *) printf '%s\n' 'unexpected app name' >&2; exit 1 ;;
 esac"#,
     );
     let output = repo
@@ -174,7 +175,7 @@ fn preview_describes_conditional_setup_without_a_destination() {
     assert!(stderr.contains("Would install dependencies if the new worktree has a package.json."));
     assert!(
         stderr
-            .contains("Would run next typegen for a Next.js app if its installed CLI supports it.")
+            .contains("Would run next typegen if the worktree root declares Next.js, has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")
     );
     repo.assert_no_checkout("sample project-topic");
 }
@@ -214,4 +215,60 @@ fn reports_and_executes_npm_ci_for_a_locked_npm_project() {
         .unwrap(),
         b"ci\n"
     );
+}
+
+#[test]
+fn an_invalid_manifest_blocks_installation_before_scripts_run() {
+    let repo = Repo::new();
+    fs::write(repo.checkout.join("package.json"), "{").unwrap();
+    fs::write(repo.checkout.join("package-lock.json"), "{}").unwrap();
+    repo.git(&["add", "package.json", "package-lock.json"]);
+    repo.git(&["commit", "-m", "invalid manifest"]);
+    executable(&repo, "npm", r#": > "$HOME/npm-invoked""#);
+    let output = repo.run(&["topic"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Invalid manifest") && stderr.contains("package.json"),
+        "{stderr}"
+    );
+    assert!(
+        !repo
+            .sandbox
+            .path()
+            .join("npm-invoked")
+            .try_exists()
+            .unwrap()
+    );
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[test]
+fn failed_yarn_version_check_stops_setup_instead_of_guessing_install_flags() {
+    let repo = Repo::new();
+    fs::write(
+        repo.checkout.join("package.json"),
+        r#"{"packageManager":"yarn@4"}"#,
+    )
+    .unwrap();
+    repo.git(&["add", "package.json"]);
+    repo.git(&["commit", "-m", "use yarn"]);
+    executable(
+        &repo,
+        "yarn",
+        r#"if [ "$1" = --version ]; then echo "no version available" >&2; exit 7; fi
+: > "$HOME/yarn-invoked""#,
+    );
+    let output = repo.run(&["topic"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("yarn --version failed"), "{stderr}");
+    assert!(stderr.contains("no version available"), "{stderr}");
+    assert!(
+        !repo
+            .sandbox
+            .path()
+            .join("yarn-invoked")
+            .try_exists()
+            .unwrap()
+    );
+    repo.assert_no_checkout("sample project-topic");
 }

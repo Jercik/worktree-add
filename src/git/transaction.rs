@@ -41,7 +41,7 @@ impl WorktreePlan {
                 }
                 Source::Head => format!("git worktree add -b {branch} -- {destination}"),
             };
-            log.step(format!("Would run {equivalent}"));
+            log.preview(format!("Equivalent checkout: {equivalent}"))?;
             return after_checkout();
         }
         let worktrees = Worktrees::read(root)?;
@@ -115,7 +115,7 @@ impl WorktreePlan {
         #[cfg(target_os = "macos")]
         if seed {
             crate::check_interrupted()?;
-            let count = tracked::seed(root, dest)?;
+            let count = tracked::seed(root, dest, log)?;
             crate::check_interrupted()?;
             // --merge leaves a shared file alone if it was edited after publication.
             let mode = if count == 0 { "--hard" } else { "--merge" };
@@ -165,6 +165,7 @@ impl WorktreePlan {
             );
             return Ok(Checkout::Unborn);
         };
+        let expected = BranchConfig::expected_tracking(root, branch, &self.source)?;
         let before = BranchConfig::read(root, branch)?;
         let branch_command = |args: &[&str]| {
             log.step(format!("git {}", args.join(" ")));
@@ -191,7 +192,7 @@ impl WorktreePlan {
         } else {
             Ok(())
         };
-        created.after = Some(BranchConfig::read(root, branch)?);
+        created.after = Some(expected.confirmed(root, branch)?);
         tracking?;
         Ok(Checkout::Existing)
     }

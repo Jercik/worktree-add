@@ -103,11 +103,11 @@ fn quoted(value: &str) -> String {
     Value::String(value.to_owned()).to_string()
 }
 
-pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) {
+pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) -> Result<()> {
     let environment = env::var_os("WORKTREE_ADD_APP");
     let environment = environment.as_ref().map(|value| value.to_string_lossy());
     let path_label = quoted(&destination.to_string_lossy());
-    let open_app = |app: Option<&str>| {
+    let open_app = |app: Option<&str>| -> Result<()> {
         let app_label = app.map(quoted);
         if let (Some(name), Some(label)) = (app, &app_label)
             && name.chars().any(char::is_control)
@@ -115,16 +115,16 @@ pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) {
             log.warn(format!(
                 "Skipping app {label}: contains control characters."
             ));
-            return;
+            return Ok(());
         }
         let label = app_label.as_ref().unwrap_or(&path_label);
         if log.dry_run {
             if app.is_some() {
-                log.step(format!("Would open {path_label} in {label}"));
+                log.preview(format!("Would open {path_label} in {label}"))?;
             } else {
-                log.step(format!("Would open {path_label}"));
+                log.preview(format!("Would open {path_label}"))?;
             }
-            return;
+            return Ok(());
         }
         log.step(format!("Opening {label} …"));
         if let Err(error) = launch(destination, app) {
@@ -139,11 +139,12 @@ pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) {
             };
             log.warn(format!("Failed to open {label}: {error}.{argument_hint}"));
         }
+        Ok(())
     };
     match target(apps, environment.as_deref(), open) {
-        Target::None => {}
+        Target::None => Ok(()),
         Target::Default => open_app(None),
-        Target::Apps(apps) => apps.iter().for_each(|app| open_app(Some(app))),
+        Target::Apps(apps) => apps.iter().try_for_each(|app| open_app(Some(app))),
     }
 }
 

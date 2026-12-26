@@ -386,6 +386,23 @@ fn a_branch_checked_out_elsewhere_during_setup_is_not_deleted() {
 
 #[cfg(unix)]
 #[test]
+fn a_failed_run_cleans_up_after_its_stderr_reader_closes() {
+    let repo = Repo::new();
+    repo.npm(
+        r#": > "$HOME/setup-started"
+exit 1"#,
+    );
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = repo.cli().arg("topic").stderr(writer).output().unwrap();
+    expect_status(&output, 1);
+    assert!(repo.sandbox.path().join("setup-started").is_file());
+    repo.assert_no_checkout("sample project-topic");
+    assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+}
+
+#[cfg(unix)]
+#[test]
 fn sigint_during_setup_exits_130_and_cleans_up_its_checkout_and_branch() {
     let repo = Repo::new();
     repo.npm("kill -INT \"$PPID\"");
@@ -448,6 +465,55 @@ fn submodule_worktrees_land_outside_the_parent_checkout() {
         "refs/heads/feature/sub"
     );
     assert!(!repo.checkout.join("modules/component-feature-sub").exists());
+}
+
+#[cfg(unix)]
+fn interactive_replacement(configure: impl FnOnce(&mut Command)) -> Output {
+    use std::fs::File;
+    use std::io::Write;
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "existing content").unwrap();
+    let pty = nix::pty::openpty(None, None).unwrap();
+    let mut terminal = File::from(pty.master);
+    terminal.write_all(b"n\n\x04").unwrap();
+    let mut command = repo.cli();
+    configure(&mut command);
+    let output = command
+        .args(["topic", "--interactive"])
+        .stdin(pty.slave)
+        .output()
+        .unwrap();
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"existing content");
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn invisible_confirmation_is_a_failure_not_a_cancellation() {
+    let output = interactive_replacement(|command| {
+        command.stderr(fs::File::open("/dev/null").unwrap());
+    });
+    expect_status(&output, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_refuses_to_prompt_even_with_interactive_terminal_input() {
+    let output = interactive_replacement(|command| {
+        command.env("CI", "true");
+    });
+    expect_status(&output, 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("disabled in CI")
+            && stderr
+                .split_once("--yes")
+                .is_some_and(|(warning, _)| warning.contains("save staged changes")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("[y/N]"), "{stderr}");
 }
 
 #[test]
@@ -539,4 +605,44 @@ fn replacing_a_registered_destination_saves_local_files_in_the_trash() {
         repo.git(&["branch", "--list", "previous"]).trim(),
         "previous"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn version_reports_an_unwritable_stdout() {
+    let output = Command::new(env!("CARGO_BIN_EXE_worktree-add"))
+        .arg("--version")
+        .stdout(fs::File::open("/dev/null").unwrap())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Could not write to stdout"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_preview_is_a_failure() {
+    let repo = Repo::new();
+    let result = repo
+        .cli()
+        .args(["--dry-run", "topic"])
+        .stderr(fs::File::open("/dev/null").unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(result.code(), Some(1));
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[cfg(unix)]
+#[test]
+fn help_fails_when_the_reader_has_closed_the_pipe() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(env!("CARGO_BIN_EXE_worktree-add"))
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .unwrap();
+    expect_status(&output, 141);
+    assert!(output.stderr.is_empty());
 }

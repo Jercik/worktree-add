@@ -16,6 +16,7 @@ use tempfile::TempDir;
 use unicode_normalization::UnicodeNormalization;
 
 use super::nul_fields;
+use crate::Logger;
 use crate::git::{command, output_without_cancellation};
 
 struct Entry {
@@ -299,9 +300,15 @@ fn publish(
     destination: &Path,
     scratch: &Path,
     checked: Vec<(Entry, PathBuf)>,
+    log: &Logger,
 ) -> Result<Vec<Entry>> {
+    if checked.is_empty() {
+        return Ok(Vec::new());
+    }
     let tree = scratch.join("publish");
-    if fs::create_dir(&tree).is_err() {
+    let created =
+        fs::create_dir(&tree).with_context(|| format!("Cannot create {}", tree.display()));
+    if or_ordinary_checkout(created, log).is_none() {
         return Ok(vec![]);
     }
     let mut groups = BTreeMap::<String, Vec<(Entry, PathBuf)>>::new();
@@ -359,8 +366,18 @@ fn remove_scratch(directory: TempDir) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn seed(source: &Path, destination: &Path) -> Result<usize> {
-    let entries = candidates(source, destination).unwrap_or_default();
+fn or_ordinary_checkout<T>(result: Result<T>, log: &Logger) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            log.detail(format!("Cannot share tracked files: {error:#}."));
+            None
+        }
+    }
+}
+
+pub(crate) fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<usize> {
+    let entries = or_ordinary_checkout(candidates(source, destination), log).unwrap_or_default();
     if entries.is_empty() {
         return Ok(0);
     }
@@ -370,24 +387,28 @@ pub(crate) fn seed(source: &Path, destination: &Path) -> Result<usize> {
             destination.display()
         );
     }
-    if !find_metadata(destination, &["-prune", "-acl", "-print"])
-        .is_ok_and(|output| output.is_empty())
-    {
+    let access_list = find_metadata(destination, &["-prune", "-acl", "-print"]);
+    if or_ordinary_checkout(access_list, log).is_none_or(|output| !output.is_empty()) {
         return Ok(0);
     }
-    let Ok(admin) =
-        output_without_cancellation(command(destination).args(["rev-parse", "--absolute-git-dir"]))
-    else {
+    let admin =
+        output_without_cancellation(command(destination).args(["rev-parse", "--absolute-git-dir"]));
+    let Some(admin) = or_ordinary_checkout(admin, log) else {
         return Ok(0);
     };
     let path = Path::new(std::ffi::OsStr::from_bytes(
         admin.strip_suffix(b"\n").unwrap_or(&admin),
     ));
-    let Ok(scratch) = tempfile::Builder::new().prefix("clone-").tempdir_in(path) else {
+    let scratch = tempfile::Builder::new()
+        .prefix("clone-")
+        .tempdir_in(path)
+        .context("Cannot create a staging directory");
+    let Some(scratch) = or_ordinary_checkout(scratch, log) else {
         return Ok(0);
     };
-    let checked = prepare(source, scratch.path(), entries).unwrap_or_default();
-    let result = publish(destination, scratch.path(), checked);
+    let checked =
+        or_ordinary_checkout(prepare(source, scratch.path(), entries), log).unwrap_or_default();
+    let result = publish(destination, scratch.path(), checked, log);
     remove_scratch(scratch)?;
     let published = result?;
     if published.is_empty() {

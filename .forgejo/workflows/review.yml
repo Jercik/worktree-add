@@ -70,7 +70,7 @@ jobs:
     name: Review
     steps:
       - name: Run review wrapper
-        uses: https://code.j4k.dev/j4k-oss/review-wrapper@3698b848bffe0293b2f8e94cd941d9c0487eb3a1
+        uses: https://code.j4k.dev/j4k-oss/review-wrapper@95f4cb9057955ef9fd620622591628d4297ef53b
         with:
           expected-service-origin: https://review.j4k.dev
           max-failed-unit-percent: "0"

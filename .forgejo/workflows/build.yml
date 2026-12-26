@@ -29,23 +29,42 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Check for external Cargo dependencies
+      - name: Hash external Cargo dependencies
         id: cargo-sources
         working-directory: .
         run: |
-          awk '/^[[:space:]]*source[[:space:]]*=/ { external = 1 }
-               END { if (external) print "external=true" }' 'Cargo.lock' >> "$GITHUB_OUTPUT"
+          python3 -I -S - 'Cargo.lock' >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import hashlib
+          import json
+          import sys
+          import tomllib
+
+          pins = set()
+          for path in sys.argv[1:]:
+              try:
+                  with open(path, "rb") as file:
+                      lock = tomllib.load(file)
+                  for package in lock.get("package", []):
+                      if "source" in package:
+                          pin = [package["name"], package["version"], package["source"], package.get("checksum")]
+                          pins.add(json.dumps(pin, separators=(",", ":")))
+              except (ValueError, KeyError, TypeError) as error:
+                  sys.exit(f"Invalid {path}: {error}")
+          if pins:
+              data = "\n".join(sorted(pins)).encode()
+              print("digest=" + hashlib.sha256(data).hexdigest())
+          PYTHON
 
       - name: Restore cargo registry
         id: cargo-cache
-        if: steps.cargo-sources.outputs.external == 'true'
+        if: steps.cargo-sources.outputs.digest != ''
         uses: actions/cache/restore@v6
         with:
           path: |
             /usr/local/cargo/registry/index/
             /usr/local/cargo/registry/cache/
             /usr/local/cargo/git/db/
-          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ steps.cargo-sources.outputs.digest }}
           restore-keys: cargo-registry-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Verify Rust toolchain

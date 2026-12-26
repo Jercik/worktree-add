@@ -75,23 +75,42 @@ jobs:
           check_cargo_component 'clippy' '' clippy -V
           check_cargo_component 'rustfmt' ' (rustfmt required)' fmt --version
 
-      - name: Check for external Cargo dependencies
+      - name: Hash external Cargo dependencies
         id: cargo-sources
         working-directory: .
         run: |
-          awk '/^[[:space:]]*source[[:space:]]*=/ { external = 1 }
-               END { if (external) print "external=true" }' 'Cargo.lock' >> "$GITHUB_OUTPUT"
+          python3 -I -S - 'Cargo.lock' >> "$GITHUB_OUTPUT" <<'PYTHON'
+          import hashlib
+          import json
+          import sys
+          import tomllib
+
+          pins = set()
+          for path in sys.argv[1:]:
+              try:
+                  with open(path, "rb") as file:
+                      lock = tomllib.load(file)
+                  for package in lock.get("package", []):
+                      if "source" in package:
+                          pin = [package["name"], package["version"], package["source"], package.get("checksum")]
+                          pins.add(json.dumps(pin, separators=(",", ":")))
+              except (ValueError, KeyError, TypeError) as error:
+                  sys.exit(f"Invalid {path}: {error}")
+          if pins:
+              data = "\n".join(sorted(pins)).encode()
+              print("digest=" + hashlib.sha256(data).hexdigest())
+          PYTHON
 
       - name: Restore cargo registry
         id: cargo-cache
-        if: steps.cargo-sources.outputs.external == 'true'
+        if: steps.cargo-sources.outputs.digest != ''
         uses: actions/cache/restore@v6
         with:
           path: |
             /usr/local/cargo/registry/index/
             /usr/local/cargo/registry/cache/
             /usr/local/cargo/git/db/
-          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-registry-${{ runner.os }}-${{ runner.arch }}-${{ steps.cargo-sources.outputs.digest }}
           restore-keys: ${{ github.event_name == 'pull_request' && format('cargo-registry-{0}-{1}-', runner.os, runner.arch) || '' }}
 
       - name: Fetch dependencies
@@ -104,13 +123,13 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy (default features)
-        run: cargo clippy --workspace --locked --all-targets -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes_without_reason -D unsafe_code
       - name: Clippy (shipped code, default features)
-        run: cargo clippy --workspace --locked -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
+        run: cargo clippy --workspace --locked -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice -D clippy::let_underscore_must_use -D clippy::unused_result_ok
       - name: Clippy (all features)
-        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D unsafe_code
+        run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings -D clippy::dbg_macro -D clippy::todo -D clippy::unimplemented -D clippy::undocumented_unsafe_blocks -D clippy::allow_attributes_without_reason -D unsafe_code
       - name: Clippy (shipped code, all features)
-        run: cargo clippy --workspace --locked --all-features -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice
+        run: cargo clippy --workspace --locked --all-features -- -D clippy::unwrap_used -D clippy::indexing_slicing -D clippy::string_slice -D clippy::let_underscore_must_use -D clippy::unused_result_ok
 
       - name: Record the verdict
         id: verdict
@@ -118,7 +137,7 @@ jobs:
         run: echo "verified=true" >> "$GITHUB_OUTPUT"
 
       - name: Save cargo registry
-        if: steps.cargo-sources.outputs.external == 'true' && github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
+        if: steps.cargo-sources.outputs.digest != '' && github.event_name != 'pull_request' && steps.cargo-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |

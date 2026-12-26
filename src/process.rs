@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
+use crate::logger::write_diagnostic;
+
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 type Cancel = Box<dyn FnOnce() + Send>;
 
@@ -87,12 +89,16 @@ pub fn confirmation_line() -> io::Result<String> {
     let (writer, reader) = mpsc::channel();
     let cancel_writer = writer.clone();
     let _registration = InterruptRegistration::new(move || {
-        let _ = cancel_writer.send(Err(interrupt_error()));
+        if cancel_writer.send(Err(interrupt_error())).is_err() {
+            write_diagnostic(format_args!("Could not cancel the confirmation prompt."));
+        }
     });
     thread::Builder::new().spawn(move || {
         let mut answer = String::new();
         let result = io::stdin().read_line(&mut answer).map(|_| answer);
-        let _ = writer.send(result);
+        if let Err(mpsc::SendError(Err(error))) = writer.send(result) {
+            write_diagnostic(format_args!("Could not read the confirmation: {error}"));
+        }
     })?;
     reader.recv().map_err(io::Error::other)?
 }
@@ -146,13 +152,16 @@ fn run(command: &mut Command) -> io::Result<Output> {
     let mut child = command.process_group(0).spawn()?;
     let pid = rustix::process::Pid::from_child(&child);
     let group = Pid::from_raw(pid.as_raw_nonzero().get());
-    let registration = InterruptRegistration::new(move || {
+    let stop_group = move || {
         if let Err(error) = killpg(group, Signal::SIGKILL)
             && error != nix::errno::Errno::ESRCH
         {
-            eprintln!("Could not stop child process group {group}: {error}");
+            write_diagnostic(format_args!(
+                "Could not stop child process group {group}: {error}"
+            ));
         }
-    });
+    };
+    let registration = InterruptRegistration::new(stop_group);
     let wait_exit = |options| {
         rustix::io::retry_on_intr(|| {
             waitid(
@@ -178,7 +187,7 @@ fn run(command: &mut Command) -> io::Result<Output> {
         Ok(streams)
     })();
     if job.is_err() {
-        let _ = killpg(group, Signal::SIGKILL);
+        stop_group();
     }
     drop(registration);
     let status = child.wait()?;
@@ -216,7 +225,7 @@ fn run(command: &mut Command) -> io::Result<Output> {
         if !terminated.is_ok_and(|output| output.status.success())
             && let Err(error) = target.kill()
         {
-            eprintln!("Could not stop child process: {error}");
+            write_diagnostic(format_args!("Could not stop child process: {error}"));
         }
     });
     let streams = read_streams(child.take_stdout(), child.take_stderr());

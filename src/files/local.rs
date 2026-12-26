@@ -162,9 +162,9 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
     for name in names {
         crate::check_interrupted()?;
         if log.dry_run {
-            log.detail(format!(
+            log.plan_detail(format!(
                 "Would copy {name} unless its path conflicts with the new checkout."
-            ));
+            ))?;
             continue;
         }
         let relative = Path::new(&name);

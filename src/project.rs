@@ -2,8 +2,8 @@ mod manager;
 
 use std::{fs, io, path::Path};
 
-use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value};
 
 use crate::{Logger, check_interrupted, process};
 use manager::{CommandLine, detect};
@@ -21,15 +21,34 @@ fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
     Ok(())
 }
 
-fn is_next_app(cwd: &Path) -> Result<bool> {
+fn project_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            let meta = if meta.is_symlink() {
+                fs::metadata(path).with_context(|| format!("Cannot resolve {}", path.display()))?
+            } else {
+                meta
+            };
+            ensure!(meta.is_file(), "Not a regular file: {}", path.display());
+            Ok(true)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
+fn read_manifest(cwd: &Path) -> Result<Option<Map<String, Value>>> {
     let path = cwd.join("package.json");
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).with_context(|| format!("Cannot read {}", path.display())),
-    };
-    let pkg: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("Invalid manifest {}", path.display()))?;
+    if !project_file(&path)? {
+        return Ok(None);
+    }
+    let bytes = fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .with_context(|| format!("Invalid manifest {}", path.display()))
+}
+
+fn is_next_app(cwd: &Path, pkg: &Map<String, Value>) -> Result<bool> {
     let next = ["dependencies", "devDependencies"]
         .into_iter()
         .filter_map(|section| pkg.get(section)?.get("next"))
@@ -63,36 +82,42 @@ fn offers_typegen(help: &[u8]) -> bool {
 
 pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     if log.dry_run {
-        log.step("Would install dependencies if the new worktree has a package.json.");
-        log.step("Would run next typegen for a Next.js app if its installed CLI supports it.");
+        log.preview("Would install dependencies if the new worktree has a package.json.")?;
+        log.preview("Would run next typegen if the worktree root declares Next.js, has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")?;
         return Ok(());
     }
-    if !destination.join("package.json").try_exists()? {
+    let Some(manifest) = read_manifest(destination)? else {
         return Ok(());
-    }
-
-    let manager = detect(destination)?;
-    let install = manager.install(destination);
+    };
+    let manager = detect(destination, &manifest)?;
+    let install = manager.install(destination)?.command_line();
     check_interrupted()?;
     log.step(format!("Running {install} …"));
     execute(destination, &install)?;
-    if !is_next_app(destination)? {
+    let Some(updated) = read_manifest(destination)? else {
+        return Ok(());
+    };
+    if !is_next_app(destination, &updated)? {
         return Ok(());
     }
     log.step("Checking Next.js CLI typegen support …");
-    let manager = detect(destination)?;
+    let manager = detect(destination, &updated)?;
     let help = manager.next("--help");
     log.step(format!("Running {help} …"));
     let output = process::output(help.command(destination).stdin(std::process::Stdio::null()));
     check_interrupted()?;
-    if output.is_ok_and(|output| output.status.success() && offers_typegen(&output.stdout)) {
-        let typegen = manager.next("typegen");
-        log.step(format!("Running {typegen} …"));
-        execute(destination, &typegen)?;
-    } else {
-        log.warn(
+    match output {
+        Ok(output) if output.status.success() && offers_typegen(&output.stdout) => {
+            let typegen = manager.next("typegen");
+            log.step(format!("Running {typegen} …"));
+            execute(destination, &typegen)?;
+        }
+        Ok(_) => log.warn(
             "Skipping next typegen: could not confirm support from the installed Next.js CLI.",
-        );
+        ),
+        Err(error) => log.warn(format!(
+            "Skipping next typegen: could not run {help}: {error}."
+        )),
     }
     Ok(())
 }
@@ -110,7 +135,10 @@ mod tests {
             r#"{"devDependencies":{"next":"16"}}"#,
         )?;
         fs::create_dir_all(root.path().join("src/pages"))?;
-        assert!(is_next_app(root.path())?);
+        assert!(is_next_app(
+            root.path(),
+            &read_manifest(root.path())?.expect("fixture manifest")
+        )?);
         Ok(())
     }
 
@@ -124,7 +152,10 @@ mod tests {
         fs::create_dir_all(root.path().join("apps/site/app"))?;
         fs::write(root.path().join("src"), "not a directory")?;
         fs::write(root.path().join("app"), "not a directory")?;
-        assert!(!is_next_app(root.path())?);
+        assert!(!is_next_app(
+            root.path(),
+            &read_manifest(root.path())?.expect("fixture manifest")
+        )?);
         Ok(())
     }
 
@@ -133,7 +164,26 @@ mod tests {
         let root = tempdir()?;
         fs::write(root.path().join("package.json"), "{}")?;
         fs::create_dir(root.path().join("pages"))?;
-        assert!(!is_next_app(root.path())?);
+        assert!(!is_next_app(
+            root.path(),
+            &read_manifest(root.path())?.expect("fixture manifest")
+        )?);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_link_must_resolve_to_a_file() -> Result<()> {
+        let root = tempdir()?;
+        let path = root.path().join("package.json");
+        std::os::unix::fs::symlink("missing.json", &path)?;
+        let error = read_manifest(root.path()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot resolve {}", path.display())
+        );
+        fs::write(root.path().join("missing.json"), "{}")?;
+        assert_eq!(read_manifest(root.path())?, Some(Map::new()));
         Ok(())
     }
 
@@ -141,7 +191,7 @@ mod tests {
     fn malformed_manifest_reports_a_parse_error() -> Result<()> {
         let root = tempdir()?;
         fs::write(root.path().join("package.json"), "{")?;
-        let error = is_next_app(root.path()).unwrap_err();
+        let error = read_manifest(root.path()).unwrap_err();
         assert!(error.downcast_ref::<serde_json::Error>().is_some());
         Ok(())
     }

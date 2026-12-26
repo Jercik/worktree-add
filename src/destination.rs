@@ -1,29 +1,34 @@
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::{Logger, check_interrupted, git, process};
 
-fn prompt_refusal(name: &str, interactive: bool) -> Option<String> {
-    let ci = std::env::var("CI").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let tty = io::stdin().is_terminal();
-    if !interactive {
-        let hint = if ci { " (CI is enabled)" } else { "" };
+const INDEX_WARNING: &str =
+    "For a linked worktree, save staged changes first: Git may prune its registration and index.";
+
+struct Prompt {
+    interactive: bool,
+    ci: bool,
+    terminal_input: bool,
+}
+
+impl Prompt {
+    fn refusal(&self, name: &str) -> Option<String> {
+        let reason = if self.ci {
+            "Interactive prompts are disabled in CI."
+        } else if !self.interactive {
+            "Refusing to prompt in non-interactive mode. To confirm, run with --interactive from a terminal with stdin attached."
+        } else if !self.terminal_input {
+            "Cannot prompt because stdin is not a TTY."
+        } else {
+            return None;
+        };
         Some(format!(
-            "Directory '{name}' already exists{hint}.\nRefusing to prompt in non-interactive mode.\nRe-run with --interactive to confirm, or --yes to move it to trash."
+            "Directory '{name}' already exists. {reason}\n{INDEX_WARNING}\nRe-run with --yes to move the directory to trash without prompting, or remove it manually."
         ))
-    } else if !tty && ci {
-        Some(format!(
-            "Directory '{name}' already exists, and CI mode is enabled.\nInteractive prompts are disabled in CI.\nRe-run with --yes to move the directory to trash, or remove it manually."
-        ))
-    } else if !tty {
-        Some(format!(
-            "Directory '{name}' already exists, but stdin is not a TTY.\nRe-run with --yes to move it to trash, or remove it manually."
-        ))
-    } else {
-        None
     }
 }
 
@@ -69,33 +74,32 @@ pub(super) fn clear(
         .file_name()
         .context("Destination has no file name")?
         .to_string_lossy();
-    if !yes && let Some(message) = prompt_refusal(&name, interactive) {
+    let prompt = Prompt {
+        interactive,
+        ci: std::env::var("CI").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+        terminal_input: io::stdin().is_terminal(),
+    };
+    if !yes && let Some(message) = prompt.refusal(&name) {
         if log.dry_run {
-            log.warn(format!(
-                "Dry run: {}",
-                message
-                    .replacen("Directory", "directory", 1)
-                    .replace('\n', " ")
-            ));
+            log.preview_warning(&message)?;
             return Ok(false);
         }
         bail!("{message}");
     }
     if log.dry_run {
         let action = if yes { "move" } else { "prompt to move" };
-        log.step(format!(
-            "Would {action} existing directory '{name}' to trash"
-        ));
+        log.preview(format!(
+            "Would {action} existing directory '{name}' to trash. {INDEX_WARNING}"
+        ))?;
         return Ok(yes);
     }
     if !yes {
-        eprint!(
-            "Directory '{name}' already exists. Move to trash and recreate? (You can restore it from your system trash if needed) [y/N] "
-        );
-        io::stderr().flush()?;
+        log.write_stderr(format_args!(
+            "Directory '{name}' already exists. You can recover files from trash. {INDEX_WARNING}\nMove to trash and recreate? [y/N] "
+        )).context("Could not display confirmation")?;
         let answer = process::confirmation_line()?;
         if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            eprintln!("Operation cancelled.");
+            crate::logger::write_diagnostic(format_args!("Operation cancelled."));
             return Ok(false);
         }
     }

@@ -35,7 +35,7 @@ impl Source {
                 ));
                 ensure!(
                     offline,
-                    "Could not reach origin to check whether '{branch}' exists, and the branch does not exist locally.\nRefusing to create a new branch from HEAD in this ambiguous state.\nRe-run with --offline to force creating a new local '{branch}' from the current HEAD."
+                    "No local branch '{branch}' exists. Refusing to branch from HEAD because the remote branch may already exist.\nRe-run with --offline to allow creating '{branch}' from HEAD if the origin query still fails."
                 );
                 check_unborn(root)?;
                 return Ok(Self::Head);
@@ -52,10 +52,10 @@ impl Source {
             return Ok(Self::Head);
         }
         if log.dry_run {
-            log.step(format!("Would fetch origin/{branch}"));
+            log.preview(format!("Would fetch origin/{branch}"))?;
             return Ok(if local.is_some() {
-                log.detail(format!("Dry run: local '{branch}' may be fast-forwarded after fetch if it is behind origin/{branch}."));
-                log.detail("Dry run does not check local/remote divergence because it skips fetch; a real run may stop with a divergence error.");
+                log.plan_detail(format!("Local '{branch}' may be fast-forwarded after fetch if it is behind origin/{branch}."))?;
+                log.plan_detail("Dry run does not check local/remote divergence because it skips fetch; a real run may stop with a divergence error.")?;
                 Self::Local { fast_forward: None }
             } else {
                 Self::Origin
@@ -146,8 +146,7 @@ fn check_unborn(root: &Path) -> Result<()> {
 
 fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
     let Some(head_ref) = optional(root, &["symbolic-ref", "--quiet", "HEAD"])? else {
-        log.detail("HEAD is detached; not checking whether it is behind origin.");
-        return Ok(());
+        return log.plan_detail("HEAD is detached; not checking whether it is behind origin.");
     };
     let branch = head_ref
         .strip_prefix("refs/heads/")
@@ -179,7 +178,7 @@ fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
                 (
                     format!("Local '{branch}' is {behind} behind origin/{branch}."),
                     format!(
-                        "Update '{branch}' first (for example with 'git pull --ff-only'), then retry."
+                        "Fetch the latest origin/{branch} from origin, fast-forward '{branch}' to it, then retry."
                     ),
                 )
             } else {
@@ -189,7 +188,7 @@ fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
                         commits(ahead)
                     ),
                     format!(
-                        "Rebase or merge '{branch}' onto origin/{branch} first (for example with 'git pull --rebase'), then retry."
+                        "Fetch the latest origin/{branch} from origin. Rebase '{branch}' onto it or merge it into '{branch}', then retry."
                     ),
                 )
             }

@@ -40,6 +40,7 @@ impl WorktreePlan {
         worktrees.ensure_available(branch)?;
         let destination = worktrees.destination(&root, branch)?;
         let source = Source::resolve(&root, branch, offline, allow_stale, log)?;
+        config::BranchConfig::expected_tracking(&root, branch, &source)?;
         Ok(Self {
             root,
             branch: branch.into(),

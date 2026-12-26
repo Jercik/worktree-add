@@ -6,11 +6,12 @@ mod logger;
 mod process;
 mod project;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, error::ErrorKind};
-use logger::Logger;
+use logger::{Logger, write_diagnostic};
 use process::{check_interrupted, interrupted};
 
 #[derive(Parser)]
@@ -19,7 +20,7 @@ use process::{check_interrupted, interrupted};
     args_override_self = true,
     about,
     version,
-    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. Use --app \"\" with --open to open nothing.\nRequires Git; project setup also needs a package manager when package.json is present."
+    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. To suppress --open, use --app \"\" without any named --app options.\nRequires Git; project setup also needs a package manager when package.json is present."
 )]
 struct Options {
     /// Branch name for the worktree
@@ -42,13 +43,13 @@ struct Options {
     /// Skip dependency installation and Next.js type generation
     #[arg(long)]
     no_setup: bool,
-    /// Move an existing destination to trash without prompting
+    /// Move an existing destination to trash without prompting. Save staged changes first: Git may prune a linked worktree's index
     #[arg(short, long)]
     yes: bool,
     /// Preview the operation without making changes
     #[arg(long)]
     dry_run: bool,
-    /// Allow confirmation prompts (requires a TTY)
+    /// Allow confirmation prompts (requires terminal stdin and CI mode off)
     #[arg(long)]
     interactive: bool,
     /// Show progress on stderr
@@ -72,7 +73,7 @@ fn run(options: Options, log: &Logger) -> Result<()> {
     plan.create(log, || {
         check_interrupted()?;
         if options.no_copy {
-            log.skipped("copying untracked and ignored local files (--no-copy).");
+            log.skipped("copying untracked and ignored local files (--no-copy).")?;
         } else {
             files::copy_untracked_files(&plan.root, &plan.destination, log)?;
         }
@@ -80,32 +81,53 @@ fn run(options: Options, log: &Logger) -> Result<()> {
         if options.no_setup {
             log.skipped(
                 "project setup (--no-setup): dependency installation and Next.js type generation.",
-            );
+            )?;
         } else {
             project::setup(&plan.destination, log)?;
         }
         check_interrupted()?;
-        apps::open(&plan.destination, &options.app, options.open, log);
+        apps::open(&plan.destination, &options.app, options.open, log)?;
         check_interrupted()
     })
+}
+
+fn write_stdout(message: std::fmt::Arguments<'_>) -> io::Result<()> {
+    #[cfg(unix)]
+    let stdout = {
+        use std::os::fd::AsFd;
+        std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?)
+    };
+    #[cfg(not(unix))]
+    let stdout = io::stdout().lock();
+    let mut output = anstream::AutoStream::auto(stdout);
+    output.write_fmt(message)?;
+    output.flush()
+}
+
+fn stdout_status(message: std::fmt::Arguments<'_>) -> ExitCode {
+    match write_stdout(message) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::from(141),
+        Err(error) => {
+            write_diagnostic(format_args!("Could not write to stdout: {error}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
     let options = match Options::try_parse() {
         Ok(options) => options,
         Err(error) if error.kind() == ErrorKind::DisplayVersion => {
-            println!("{}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+            return stdout_status(format_args!("{}\n", env!("CARGO_PKG_VERSION")));
         }
-        Err(error) => {
-            let code = if error.use_stderr() {
-                ExitCode::FAILURE
-            } else {
-                ExitCode::SUCCESS
-            };
-            let _ = error.print();
-            return code;
+        Err(error) if error.use_stderr() => {
+            if let Err(failure) = error.print() {
+                write_diagnostic(format_args!("Could not show the usage error: {failure}"));
+            }
+            return ExitCode::FAILURE;
         }
+        Err(help) => return stdout_status(format_args!("{}", help.render().ansi())),
     };
     let log = Logger::new(options.verbose, options.dry_run);
     let result = run(options, &log);
@@ -116,7 +138,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error:#}");
+            write_diagnostic(format_args!("{error:#}"));
             ExitCode::FAILURE
         }
     }
