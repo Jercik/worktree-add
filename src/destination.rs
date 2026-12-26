@@ -9,27 +9,19 @@ use crate::{Logger, check_interrupted, git, process};
 const INDEX_WARNING: &str =
     "For a linked worktree, save staged changes first: Git may prune its registration and index.";
 
-struct Prompt {
-    interactive: bool,
-    ci: bool,
-    terminal_input: bool,
-}
-
-impl Prompt {
-    fn refusal(&self, name: &str) -> Option<String> {
-        let reason = if self.ci {
-            "Interactive prompts are disabled in CI."
-        } else if !self.interactive {
-            "Refusing to prompt in non-interactive mode. To confirm, run with --interactive from a terminal with stdin attached."
-        } else if !self.terminal_input {
-            "Cannot prompt because stdin is not a TTY."
-        } else {
-            return None;
-        };
-        Some(format!(
-            "Directory '{name}' already exists. {reason}\n{INDEX_WARNING}\nRe-run with --yes to move the directory to trash without prompting, or remove it manually."
-        ))
-    }
+fn prompt_refusal(name: &str, interactive: bool) -> Option<String> {
+    let reason = if std::env::var("CI").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        "Interactive prompts are disabled in CI."
+    } else if !interactive {
+        "Refusing to prompt in non-interactive mode. To confirm, run with --interactive from a terminal with stdin attached."
+    } else if !io::stdin().is_terminal() {
+        "Cannot prompt because stdin is not a TTY."
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Directory '{name}' already exists. {reason}\n{INDEX_WARNING}\nRe-run with --yes to move the directory to trash without prompting, or remove it manually."
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -74,12 +66,7 @@ pub(super) fn clear(
         .file_name()
         .context("Destination has no file name")?
         .to_string_lossy();
-    let prompt = Prompt {
-        interactive,
-        ci: std::env::var("CI").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-        terminal_input: io::stdin().is_terminal(),
-    };
-    if !yes && let Some(message) = prompt.refusal(&name) {
+    if !yes && let Some(message) = prompt_refusal(&name, interactive) {
         if log.dry_run {
             log.preview_warning(&message)?;
             return Ok(false);

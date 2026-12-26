@@ -40,7 +40,7 @@ impl WorktreePlan {
         worktrees.ensure_available(branch)?;
         let destination = worktrees.destination(&root, branch)?;
         let source = Source::resolve(&root, branch, offline, allow_stale, log)?;
-        config::BranchConfig::expected_tracking(&root, branch, &source)?;
+        config::TrackingPlan::predict(&root, branch, &source)?;
         Ok(Self {
             root,
             branch: branch.into(),
@@ -200,6 +200,20 @@ fn origin_ref(branch: &str) -> String {
 }
 fn local_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
+}
+
+struct SymbolicHead(String);
+
+impl SymbolicHead {
+    fn read(root: &Path) -> Result<Option<Self>> {
+        Ok(optional(root, &["symbolic-ref", "--quiet", "HEAD"])?.map(Self))
+    }
+
+    fn local_branch(&self) -> Result<&str> {
+        self.0
+            .strip_prefix("refs/heads/")
+            .context("HEAD does not point to a local branch")
+    }
 }
 
 fn origin_head(root: &Path, branch: &str) -> Result<Option<String>> {

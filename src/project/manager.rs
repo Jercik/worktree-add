@@ -3,7 +3,7 @@ use std::{fmt, path::Path, process::Command};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
-use super::{project_file, read_manifest};
+use super::{Project, project_file, read_manifest};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Manager {
@@ -14,6 +14,7 @@ pub(super) enum Manager {
     Deno,
 }
 
+#[derive(Debug)]
 pub(super) struct CommandLine {
     program: &'static str,
     args: Vec<&'static str>,
@@ -108,59 +109,39 @@ fn manager_in(directory: &Path, manifest: Option<&Map<String, Value>>) -> Result
     Ok(None)
 }
 
-pub(super) fn detect(cwd: &Path, manifest: &Map<String, Value>) -> Result<Manager> {
-    if let Some(manager) = manager_in(cwd, Some(manifest))? {
-        return Ok(manager);
-    }
-    for directory in cwd
-        .ancestors()
-        .skip(1)
-        .take_while(|dir| dir.parent().is_some())
-    {
-        if let Some(manager) = manager_in(directory, read_manifest(directory)?.as_ref())? {
+impl Project<'_> {
+    pub(super) fn manager(&self) -> Result<Manager> {
+        if let Some(manager) = manager_in(self.root, Some(&self.manifest))? {
             return Ok(manager);
         }
-    }
-    Ok(Manager::Npm)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum Install {
-    Npm,
-    NpmCi,
-    Pnpm,
-    YarnClassic,
-    YarnModern,
-    Bun,
-    Deno,
-}
-
-impl Install {
-    pub(super) fn command_line(self) -> CommandLine {
-        match self {
-            Self::NpmCi => CommandLine::new("npm", ["ci"]),
-            Self::Npm => CommandLine::new("npm", ["install"]),
-            Self::Pnpm => CommandLine::new("pnpm", ["install", "--frozen-lockfile"]),
-            Self::YarnModern => CommandLine::new("yarn", ["install", "--immutable"]),
-            Self::YarnClassic => CommandLine::new("yarn", ["install", "--frozen-lockfile"]),
-            Self::Bun => CommandLine::new("bun", ["install", "--frozen-lockfile"]),
-            Self::Deno => CommandLine::new("deno", ["install", "--frozen"]),
+        for directory in self
+            .root
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.parent().is_some())
+        {
+            if let Some(manager) = manager_in(directory, read_manifest(directory)?.as_ref())? {
+                return Ok(manager);
+            }
         }
+        Ok(Manager::Npm)
+    }
+
+    pub(super) fn install_command(&self) -> Result<CommandLine> {
+        Ok(match self.manager()? {
+            Manager::Npm if project_file(&self.root.join("package-lock.json"))? => {
+                CommandLine::new("npm", ["ci"])
+            }
+            Manager::Npm => CommandLine::new("npm", ["install"]),
+            Manager::Pnpm => CommandLine::new("pnpm", ["install", "--frozen-lockfile"]),
+            Manager::Yarn => yarn_install(self.root)?,
+            Manager::Bun => CommandLine::new("bun", ["install", "--frozen-lockfile"]),
+            Manager::Deno => CommandLine::new("deno", ["install", "--frozen"]),
+        })
     }
 }
 
 impl Manager {
-    pub(super) fn install(self, cwd: &Path) -> Result<Install> {
-        Ok(match self {
-            Self::Npm if project_file(&cwd.join("package-lock.json"))? => Install::NpmCi,
-            Self::Npm => Install::Npm,
-            Self::Pnpm => Install::Pnpm,
-            Self::Yarn => yarn_install(cwd)?,
-            Self::Bun => Install::Bun,
-            Self::Deno => Install::Deno,
-        })
-    }
-
     pub(super) fn next(self, arg: &'static str) -> CommandLine {
         match self {
             Self::Pnpm => CommandLine::new("pnpm", ["exec", "next", arg]),
@@ -171,7 +152,7 @@ impl Manager {
     }
 }
 
-fn yarn_install(cwd: &Path) -> Result<Install> {
+fn yarn_install(cwd: &Path) -> Result<CommandLine> {
     let output = crate::process::output(
         Command::new("yarn")
             .current_dir(cwd)
@@ -188,16 +169,16 @@ fn yarn_install(cwd: &Path) -> Result<Install> {
     parse_yarn_version(&output.stdout)
 }
 
-fn parse_yarn_version(stdout: &[u8]) -> Result<Install> {
+fn parse_yarn_version(stdout: &[u8]) -> Result<CommandLine> {
     let version = std::str::from_utf8(stdout)
         .context("Invalid output from yarn --version")?
         .trim();
     let version = semver::Version::parse(version)
         .with_context(|| format!("Invalid version from yarn --version: {version:?}"))?;
     Ok(if version.major >= 2 {
-        Install::YarnModern
+        CommandLine::new("yarn", ["install", "--immutable"])
     } else {
-        Install::YarnClassic
+        CommandLine::new("yarn", ["install", "--frozen-lockfile"])
     })
 }
 
@@ -206,6 +187,11 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
+
+    fn fixture_project(root: &Path) -> Result<Project<'_>> {
+        fs::write(root.join("package.json"), "{}")?;
+        Project::load(root)?.context("missing fixture project")
+    }
 
     #[test]
     fn version_output_must_not_include_a_banner() {
@@ -221,11 +207,11 @@ mod tests {
                 .contains("Invalid version")
         );
         assert_eq!(
-            parse_yarn_version(b"1.22.0\n")?.command_line().to_string(),
+            parse_yarn_version(b"1.22.0\n")?.to_string(),
             "yarn install --frozen-lockfile"
         );
         assert_eq!(
-            parse_yarn_version(b"2.0.0")?.command_line().to_string(),
+            parse_yarn_version(b"2.0.0")?.to_string(),
             "yarn install --immutable"
         );
         Ok(())
@@ -236,8 +222,16 @@ mod tests {
         let root = tempdir()?;
         let path = root.path().join("package-lock.json");
         fs::create_dir(&path)?;
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"packageManager":"npm@11"}"#,
+        )?;
         assert_eq!(
-            Manager::Npm.install(root.path()).unwrap_err().to_string(),
+            Project::load(root.path())?
+                .expect("fixture manifest")
+                .install_command()
+                .unwrap_err()
+                .to_string(),
             format!("Not a regular file: {}", path.display())
         );
         Ok(())
@@ -250,7 +244,10 @@ mod tests {
         fs::create_dir(&path)?;
         fs::write(root.path().join("package-lock.json"), "{}")?;
         assert_eq!(
-            detect(root.path(), &Map::new()).unwrap_err().to_string(),
+            fixture_project(root.path())?
+                .manager()
+                .unwrap_err()
+                .to_string(),
             format!("Not a regular file: {}", path.display())
         );
         Ok(())
@@ -264,7 +261,10 @@ mod tests {
         std::os::unix::fs::symlink("missing.lock", &path)?;
         fs::write(root.path().join("package-lock.json"), "{}")?;
         assert_eq!(
-            detect(root.path(), &Map::new()).unwrap_err().to_string(),
+            fixture_project(root.path())?
+                .manager()
+                .unwrap_err()
+                .to_string(),
             format!("Cannot resolve {}", path.display())
         );
         Ok(())
@@ -277,7 +277,7 @@ mod tests {
         fs::write(root.path().join("yarn.lock"), "")?;
         let child = root.path().join("child");
         fs::create_dir(&child)?;
-        let error = detect(&child, &Map::new()).unwrap_err();
+        let error = fixture_project(&child)?.manager().unwrap_err();
         assert!(error.downcast_ref::<serde_json::Error>().is_some());
         Ok(())
     }
@@ -304,7 +304,7 @@ mod tests {
         let child = root.path().join("example");
         fs::create_dir(&child)?;
         fs::write(child.join("pnpm-workspace.yaml"), "")?;
-        assert_eq!(detect(&child, &Map::new())?, Manager::Pnpm);
+        assert_eq!(fixture_project(&child)?.manager()?, Manager::Pnpm);
         Ok(())
     }
 
@@ -317,10 +317,9 @@ mod tests {
         )?;
         fs::write(root.path().join("rush.json"), "{}")?;
         assert_eq!(
-            detect(
-                root.path(),
-                &read_manifest(root.path())?.expect("fixture manifest")
-            )?,
+            Project::load(root.path())?
+                .expect("fixture manifest")
+                .manager()?,
             Manager::Deno
         );
         Ok(())
@@ -335,10 +334,9 @@ mod tests {
         )?;
         fs::write(root.path().join("bun.lock"), "")?;
         assert_eq!(
-            detect(
-                root.path(),
-                &read_manifest(root.path())?.expect("fixture manifest")
-            )?,
+            Project::load(root.path())?
+                .expect("fixture manifest")
+                .manager()?,
             Manager::Yarn
         );
         Ok(())
@@ -354,10 +352,9 @@ mod tests {
         fs::write(root.path().join("bun.lockb"), "")?;
         fs::write(root.path().join("pnpm-lock.yaml"), "")?;
         assert_eq!(
-            detect(
-                root.path(),
-                &read_manifest(root.path())?.expect("fixture manifest")
-            )?,
+            Project::load(root.path())?
+                .expect("fixture manifest")
+                .manager()?,
             Manager::Bun
         );
         Ok(())
@@ -368,7 +365,10 @@ mod tests {
         let root = tempdir()?;
         fs::write(root.path().join("aube-workspace.yaml"), "")?;
         assert_eq!(
-            detect(root.path(), &Map::new()).unwrap_err().to_string(),
+            fixture_project(root.path())?
+                .manager()
+                .unwrap_err()
+                .to_string(),
             "Unsupported package manager: aube"
         );
         Ok(())

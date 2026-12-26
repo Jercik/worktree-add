@@ -43,7 +43,7 @@ struct Options {
     /// Skip dependency installation and Next.js type generation
     #[arg(long)]
     no_setup: bool,
-    /// Move an existing destination to trash without prompting. Save staged changes first: Git may prune a linked worktree's index
+    /// Save staged changes in the destination worktree first: Git may prune its index. Move the existing destination to trash without prompting
     #[arg(short, long)]
     yes: bool,
     /// Preview the operation without making changes

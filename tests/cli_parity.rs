@@ -228,7 +228,7 @@ fn preview_shows_remote_tracking_and_local_copies_without_fetching_or_creating()
     assert_eq!(output.stdout, b"");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Would fetch origin/topic"));
-    assert!(stderr.contains("--track -b topic"));
+    assert!(stderr.contains("Checkout: new branch topic tracking origin/topic"));
     assert!(stderr.contains("Would copy .env"));
     assert_eq!(repo.git(&["branch", "-a", "--list", "*topic"]), "");
     repo.assert_no_checkout("sample project-topic");

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{commit, fetch, local_ref, normalize, optional, origin_head, origin_ref, run};
+use super::{SymbolicHead, commit, fetch, local_ref, normalize, origin_head, origin_ref, run};
 use crate::Logger;
 
 pub(super) enum Source {
@@ -145,12 +145,10 @@ fn check_unborn(root: &Path) -> Result<()> {
 }
 
 fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
-    let Some(head_ref) = optional(root, &["symbolic-ref", "--quiet", "HEAD"])? else {
+    let Some(head) = SymbolicHead::read(root)? else {
         return log.plan_detail("HEAD is detached; not checking whether it is behind origin.");
     };
-    let branch = head_ref
-        .strip_prefix("refs/heads/")
-        .context("HEAD does not point to a local branch")?;
+    let branch = head.local_branch()?;
     let Some(remote) = origin_head(root, branch)
         .with_context(|| format!("Failed to check whether '{branch}' is behind origin/{branch}"))?
     else {

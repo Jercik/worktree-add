@@ -232,7 +232,12 @@ fn find_metadata(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn prepare(source: &Path, scratch: &Path, entries: Vec<Entry>) -> Result<Vec<(Entry, PathBuf)>> {
+struct StagedFiles {
+    tree: PathBuf,
+    checked: Vec<(Entry, PathBuf)>,
+}
+
+fn stage(source: &Path, scratch: &Path, entries: Vec<Entry>) -> Result<StagedFiles> {
     let mut clones = Vec::new();
     for (i, entry) in entries.into_iter().enumerate() {
         crate::check_interrupted()?;
@@ -293,24 +298,16 @@ fn prepare(source: &Path, scratch: &Path, entries: Vec<Entry>) -> Result<Vec<(En
         file.set_times(FileTimes::new().set_accessed(now).set_modified(now))?;
         checked.push((entry, snapshot));
     }
-    Ok(checked)
+
+    let tree = scratch.join("publish");
+    if !checked.is_empty() {
+        fs::create_dir(&tree).with_context(|| format!("Cannot create {}", tree.display()))?;
+    }
+    Ok(StagedFiles { tree, checked })
 }
 
-fn publish(
-    destination: &Path,
-    scratch: &Path,
-    checked: Vec<(Entry, PathBuf)>,
-    log: &Logger,
-) -> Result<Vec<Entry>> {
-    if checked.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tree = scratch.join("publish");
-    let created =
-        fs::create_dir(&tree).with_context(|| format!("Cannot create {}", tree.display()));
-    if or_ordinary_checkout(created, log).is_none() {
-        return Ok(vec![]);
-    }
+fn publish(destination: &Path, staged: StagedFiles) -> Result<Vec<Entry>> {
+    let StagedFiles { tree, checked } = staged;
     let mut groups = BTreeMap::<String, Vec<(Entry, PathBuf)>>::new();
     for (entry, file) in checked {
         let top = entry
@@ -366,51 +363,68 @@ fn remove_scratch(directory: TempDir) -> Result<()> {
     Ok(())
 }
 
-fn or_ordinary_checkout<T>(result: Result<T>, log: &Logger) -> Option<T> {
-    match result {
-        Ok(value) => Some(value),
-        Err(error) => {
-            log.detail(format!("Cannot share tracked files: {error:#}."));
-            None
-        }
+fn staging_directory(destination: &Path) -> Result<Option<TempDir>> {
+    if !find_metadata(destination, &["-prune", "-acl", "-print"])?.is_empty() {
+        return Ok(None);
     }
+    let admin = output_without_cancellation(
+        command(destination).args(["rev-parse", "--absolute-git-dir"]),
+    )?;
+    let path = Path::new(std::ffi::OsStr::from_bytes(
+        admin.strip_suffix(b"\n").unwrap_or(&admin),
+    ));
+    tempfile::Builder::new()
+        .prefix("clone-")
+        .tempdir_in(path)
+        .map(Some)
+        .context("Cannot create a staging directory")
+}
+
+fn report_fallback(log: &Logger, error: &anyhow::Error) {
+    log.detail(format!("Cannot share tracked files: {error:#}."));
+}
+
+fn stage_and_publish(
+    source: &Path,
+    destination: &Path,
+    entries: Vec<Entry>,
+    log: &Logger,
+) -> Result<Vec<Entry>> {
+    let scratch = match staging_directory(destination) {
+        Ok(Some(scratch)) => scratch,
+        Ok(None) => return Ok(Vec::new()),
+        Err(error) => {
+            report_fallback(log, &error);
+            return Ok(Vec::new());
+        }
+    };
+    let result = match stage(source, scratch.path(), entries) {
+        Ok(staged) => publish(destination, staged),
+        Err(error) => {
+            report_fallback(log, &error);
+            Ok(Vec::new())
+        }
+    };
+    remove_scratch(scratch)?;
+    result
 }
 
 pub(crate) fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<usize> {
-    let entries = or_ordinary_checkout(candidates(source, destination), log).unwrap_or_default();
-    if entries.is_empty() {
-        return Ok(0);
-    }
+    let entries = match candidates(source, destination) {
+        Ok(entries) if entries.is_empty() => return Ok(0),
+        Ok(entries) => entries,
+        Err(error) => {
+            report_fallback(log, &error);
+            return Ok(0);
+        }
+    };
     if !fs::symlink_metadata(destination)?.is_dir() {
         bail!(
             "Worktree root is not a directory: {}",
             destination.display()
         );
     }
-    let access_list = find_metadata(destination, &["-prune", "-acl", "-print"]);
-    if or_ordinary_checkout(access_list, log).is_none_or(|output| !output.is_empty()) {
-        return Ok(0);
-    }
-    let admin =
-        output_without_cancellation(command(destination).args(["rev-parse", "--absolute-git-dir"]));
-    let Some(admin) = or_ordinary_checkout(admin, log) else {
-        return Ok(0);
-    };
-    let path = Path::new(std::ffi::OsStr::from_bytes(
-        admin.strip_suffix(b"\n").unwrap_or(&admin),
-    ));
-    let scratch = tempfile::Builder::new()
-        .prefix("clone-")
-        .tempdir_in(path)
-        .context("Cannot create a staging directory");
-    let Some(scratch) = or_ordinary_checkout(scratch, log) else {
-        return Ok(0);
-    };
-    let checked =
-        or_ordinary_checkout(prepare(source, scratch.path(), entries), log).unwrap_or_default();
-    let result = publish(destination, scratch.path(), checked, log);
-    remove_scratch(scratch)?;
-    let published = result?;
+    let published = stage_and_publish(source, destination, entries, log)?;
     if published.is_empty() {
         return Ok(0);
     }

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 
 use super::{
-    Source, command, commit, local_ref, optional, origin_ref, os_string,
-    output_without_cancellation, path_output,
+    Source, SymbolicHead, WorktreePlan, command, commit, local_ref, optional, origin_ref,
+    os_string, output_without_cancellation, path_output,
 };
 
 fn origin_merge_ref(root: &Path, branch: &str) -> Result<String> {
@@ -39,12 +39,56 @@ fn origin_merge_ref(root: &Path, branch: &str) -> Result<String> {
     )
 }
 
-#[derive(Debug)]
-pub(super) struct BranchConfig(BTreeMap<String, Vec<OsString>>);
+const REMOTE: &str = "remote";
+const MERGE: &str = "merge";
+const REBASE: &str = "rebase";
 
-impl BranchConfig {
-    pub fn read(root: &Path, branch: &str) -> Result<Self> {
-        Self::parse(
+type Values = BTreeMap<&'static str, Vec<OsString>>;
+
+pub(super) struct TrackingPlan(Values);
+
+pub(super) struct PendingTracking<'a> {
+    plan: &'a WorktreePlan,
+    before: Values,
+    expected: TrackingPlan,
+}
+
+pub(super) struct TrackingChange<'a> {
+    plan: &'a WorktreePlan,
+    before: Values,
+    confirmed: TrackingPlan,
+}
+
+impl<'a> PendingTracking<'a> {
+    pub fn capture(plan: &'a WorktreePlan) -> Result<Self> {
+        let expected = TrackingPlan::predict(&plan.root, &plan.branch, &plan.source)?;
+        let before = expected.read(&plan.root, &plan.branch)?;
+        Ok(Self {
+            plan,
+            before,
+            expected,
+        })
+    }
+
+    pub fn confirm(self) -> Result<TrackingChange<'a>> {
+        let mut expected = self.expected;
+        if !expected.0.is_empty() {
+            let observed = expected.read(&self.plan.root, &self.plan.branch)?;
+            expected
+                .0
+                .retain(|key, values| observed.get(key) == Some(values));
+        }
+        Ok(TrackingChange {
+            plan: self.plan,
+            before: self.before,
+            confirmed: expected,
+        })
+    }
+}
+
+impl TrackingPlan {
+    fn read(&self, root: &Path, branch: &str) -> Result<Values> {
+        self.parse(
             branch,
             &output_without_cancellation(
                 command(root).args(["config", "--local", "--null", "--list"]),
@@ -52,7 +96,7 @@ impl BranchConfig {
         )
     }
 
-    pub fn expected_tracking(root: &Path, branch: &str, source: &Source) -> Result<Self> {
+    pub fn predict(root: &Path, branch: &str, source: &Source) -> Result<Self> {
         let mut writes = BTreeMap::new();
         let (remote, merges, scope) = match source {
             Source::Local { .. } => return Ok(Self(writes)),
@@ -66,29 +110,24 @@ impl BranchConfig {
                 let Some(mode @ ("always" | "inherit")) = mode.as_deref() else {
                     return Ok(Self(writes));
                 };
-                let Some(head) = optional(root, &["symbolic-ref", "--quiet", "HEAD"])? else {
+                let Some(head) = SymbolicHead::read(root)? else {
                     return Ok(Self(writes));
                 };
                 if mode == "always" {
-                    (OsString::from("."), vec![OsString::from(head)], "local")
+                    (OsString::from("."), vec![OsString::from(head.0)], "local")
                 } else {
-                    let parent = head
-                        .strip_prefix("refs/heads/")
-                        .context("HEAD does not point to a local branch")?;
-                    let inherited = Self::parse(
+                    let parent = head.local_branch()?;
+                    let inherited = parse(
+                        [REMOTE, MERGE],
                         parent,
                         &output_without_cancellation(
                             command(root).args(["config", "--null", "--list"]),
                         )?,
                     )?;
-                    let Some(remote) = inherited
-                        .0
-                        .get(&format!("branch.{parent}.remote"))
-                        .and_then(|v| v.last())
-                    else {
+                    let Some(remote) = inherited.get(REMOTE).and_then(|v| v.last()) else {
                         return Ok(Self(writes));
                     };
-                    let Some(merges) = inherited.0.get(&format!("branch.{parent}.merge")) else {
+                    let Some(merges) = inherited.get(MERGE) else {
                         return Ok(Self(writes));
                     };
                     (remote.clone(), merges.clone(), "remote")
@@ -104,50 +143,58 @@ impl BranchConfig {
                 merges.len() == 1,
                 "Cannot configure automatic rebase for multiple upstream branches"
             );
-            writes.insert(
-                format!("branch.{branch}.rebase"),
-                vec![OsString::from("true")],
-            );
+            writes.insert(REBASE, vec![OsString::from("true")]);
         }
-        writes.insert(format!("branch.{branch}.remote"), vec![remote]);
-        writes.insert(format!("branch.{branch}.merge"), merges);
+        writes.insert(REMOTE, vec![remote]);
+        writes.insert(MERGE, merges);
         Ok(Self(writes))
     }
+    fn parse(&self, branch: &str, data: &[u8]) -> Result<Values> {
+        parse(self.0.keys().copied(), branch, data)
+    }
+}
 
-    pub fn confirmed(mut self, root: &Path, branch: &str) -> Result<Self> {
-        if !self.0.is_empty() {
-            let observed = Self::read(root, branch)?;
-            self.0
-                .retain(|key, values| observed.0.get(key) == Some(values));
-        }
-        Ok(self)
+fn parse(
+    fields: impl IntoIterator<Item = &'static str> + Clone,
+    branch: &str,
+    data: &[u8],
+) -> Result<Values> {
+    let prefix = format!("branch.{branch}.");
+    let mut values = Values::new();
+    for entry in data.split(|&b| b == 0) {
+        let mut parts = entry.splitn(2, |&b| b == b'\n');
+        let key = parts.next().unwrap_or_default();
+        let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        let Some(field) = fields
+            .clone()
+            .into_iter()
+            .find(|field| field.as_bytes() == suffix)
+        else {
+            continue;
+        };
+        values
+            .entry(field)
+            .or_default()
+            .push(os_string(parts.next().unwrap_or(b"true"))?);
+    }
+    Ok(values)
+}
+
+impl TrackingChange<'_> {
+    pub fn restore(&self) -> Result<()> {
+        let root = &self.plan.root;
+        let branch = &self.plan.branch;
+        self.restore_values(root, branch).with_context(|| format!("Failed to restore the config of branch '{branch}'. Its tracking values before this run: {:?}", self.before))
     }
 
-    fn parse(branch: &str, data: &[u8]) -> Result<Self> {
-        let prefix = format!("branch.{branch}.");
-        let mut values = BTreeMap::<String, Vec<OsString>>::new();
-        for entry in data.split(|&b| b == 0) {
-            let mut parts = entry.splitn(2, |&b| b == b'\n');
-            let key = parts.next().unwrap_or_default();
-            if !matches!(
-                key.strip_prefix(prefix.as_bytes()),
-                Some(b"remote" | b"merge" | b"rebase")
-            ) {
-                continue;
-            }
-            values
-                .entry(std::str::from_utf8(key)?.into())
-                .or_default()
-                .push(os_string(parts.next().unwrap_or(b"true"))?);
-        }
-        Ok(Self(values))
-    }
-
-    pub fn restore(&self, root: &Path, branch: &str, after: &Self) -> Result<()> {
-        let changed: Vec<_> = after
+    fn restore_values(&self, root: &Path, branch: &str) -> Result<()> {
+        let changed: Vec<_> = self
+            .confirmed
             .0
-            .keys()
-            .filter(|key| self.0.get(*key) != after.0.get(*key))
+            .iter()
+            .filter(|(field, values)| self.before.get(*field) != Some(*values))
             .collect();
         if changed.is_empty() {
             return Ok(());
@@ -178,17 +225,17 @@ impl BranchConfig {
                 cmd.args(["config", "--file"]).arg(&lock);
                 cmd
             };
-            let current = Self::parse(
+            let current = self.confirmed.parse(
                 branch,
                 &output_without_cancellation(config_command().args(["--null", "--list"]))?,
             )?;
             let mut edited = false;
-            for key in changed {
-                if current.0.get(key) != after.0.get(key) {
+            for (field, values) in changed {
+                if current.get(field) != Some(values) {
                     continue;
                 }
-                let previous = self.0.get(key);
-                let key = OsStr::new(key);
+                let previous = self.before.get(field);
+                let key = &format!("branch.{branch}.{field}");
                 if let Some(previous) = previous {
                     let mut values = previous.iter();
                     if let Some(first) = values.next() {

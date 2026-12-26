@@ -182,31 +182,38 @@ fn a_remote_ref_with_a_matching_suffix_is_not_the_requested_branch() {
 
 #[test]
 fn rollback_preserves_edits_between_branch_creation_and_the_config_snapshot() {
-    let fixture = Repo::new();
+    let fixture = inherited_tracking("origin");
     super::executable(
         &fixture,
         "git",
         r#"export PATH=${PATH#*:}
 git "$@" || exit $?
 if [ "$1" = branch ] && git show-ref --verify --quiet refs/heads/topic; then
-    git config branch.topic.rebase true
+    git config branch.topic.rebase false
 fi"#,
     );
-    fixture.hook(r#"touch "$HOME/checkout-attempted"; exit 41"#);
+    fixture.hook(
+        r#"git config branch.topic.rebase > "$HOME/checkout-attempted"
+git config branch.topic.rebase true
+exit 41"#,
+    );
     fixture.run(&["topic", "--no-copy", "--no-setup"], 1);
-    assert!(fixture.sandbox.path().join("checkout-attempted").is_file());
+    assert_eq!(
+        fs::read_to_string(fixture.sandbox.path().join("checkout-attempted")).unwrap(),
+        "false\n"
+    );
     assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
     assert_eq!(fixture.git(&["config", "branch.topic.rebase"]), "true");
 }
 
 #[test]
 fn rollback_restores_tracking_inherited_from_head() {
-    check_inherited_tracking_rollback("origin");
+    check_inherited_tracking_rollback("origin", "origin\nrefs/heads/base\ntrue\n");
 }
 
 #[test]
 fn rollback_restores_rebase_for_an_inherited_dot_remote() {
-    check_inherited_tracking_rollback(".");
+    check_inherited_tracking_rollback(".", ".\nrefs/heads/base\ntrue\n");
 }
 
 fn inherited_tracking(remote: &str) -> Repo {
@@ -220,7 +227,7 @@ fn inherited_tracking(remote: &str) -> Repo {
     fixture
 }
 
-fn check_inherited_tracking_rollback(remote: &str) {
+fn check_inherited_tracking_rollback(remote: &str, expected: &str) {
     let fixture = inherited_tracking(remote);
     fixture.hook(
         r#"{
@@ -233,7 +240,7 @@ fn check_inherited_tracking_rollback(remote: &str) {
     let output = fixture.run(&["topic", "--no-copy", "--no-setup"], 1);
     let tracking = fs::read_to_string(fixture.sandbox.path().join("tracking"))
         .unwrap_or_else(|e| panic!("{e}: {output:?}"));
-    assert_eq!(tracking, format!("{remote}\nrefs/heads/base\ntrue\n"));
+    assert_eq!(tracking, expected);
     assert_eq!(fixture.git(&["branch", "--list", "topic"]), "");
     assert_eq!(fixture.git(&["config", "branch.topic.remote"]), "previous");
     assert_eq!(fixture.git(&["config", "branch.topic.rebase"]), "false");
@@ -273,7 +280,7 @@ fn preview_checks_tracking_before_recommending_a_checkout() {
         diagnostic.contains("multiple upstream branches"),
         "{output:?}"
     );
-    assert!(!diagnostic.contains("Equivalent checkout:"), "{output:?}");
+    assert!(!diagnostic.contains("Checkout:"), "{output:?}");
 }
 
 #[test]

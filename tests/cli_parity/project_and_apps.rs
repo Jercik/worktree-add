@@ -24,7 +24,7 @@ fn runs_supported_next_typegen_after_frozen_install_in_the_destination() {
 case "$*" in
     'install --frozen-lockfile') touch installed ;;
     'exec next --help') test -f installed; printf '%s\n' '  typegen [directory]' ;;
-    'exec next typegen') printf '%s\n' 'generated' > routes.d.ts ;;
+    'exec next typegen') test -f installed; printf '%s\n' 'generated' > routes.d.ts ;;
     *) exit 2 ;;
 esac"#,
     );
@@ -172,10 +172,24 @@ fn preview_describes_conditional_setup_without_a_destination() {
     let repo = next_project();
     let output = repo.run(&["topic", "--dry-run"], 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Checkout: new branch topic from HEAD"),
+        "{stderr}"
+    );
+    let sibling = repo
+        .sandbox
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("sample project-topic");
+    assert!(
+        stderr.contains(&format!("Destination: {sibling:?}")),
+        "{stderr}"
+    );
     assert!(stderr.contains("Would install dependencies if the new worktree has a package.json."));
     assert!(
         stderr
-            .contains("Would run next typegen if the worktree root declares Next.js, has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")
+            .contains("Would run next typegen if the root package.json declares next in dependencies or devDependencies, the worktree has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")
     );
     repo.assert_no_checkout("sample project-topic");
 }

@@ -58,10 +58,11 @@ Running `worktree-add <branch>` from inside a repo:
    - On macOS, matching tracked files can share disk blocks with your current checkout on the same APFS volume. Editing either file leaves the other alone. Git uses its ordinary checkout when sharing would change the result, for example in a sparse checkout or when a file needs line-ending conversion.
 7. Copies untracked / ignored files into the new worktree, skipping heavy stuff
    (`node_modules`, `dist`, `.next`, caches, virtualenvs, etc.).
+   - If a local file conflicts with the new checkout, the tool keeps the version from the checkout. Use `--verbose` to see skipped conflicts.
    - On the same APFS volume, copies of regular files share disk space until you edit them. Edits in one worktree do not change the other. Where cloning is unavailable, the files are copied normally.
-   - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. Each skipped directory is named on stderr, for example `Skipping sources/codex (nested git repository).`
+   - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. When the tool detects a nested repository, it warns on stderr, for example `Skipping sources/codex (nested git repository).`
 8. Detects the package manager and installs dependencies in the new worktree.
-9. Runs `next typegen` if the worktree root declares Next.js, has an `app` or `pages` directory at the root or under `src/`, and the installed CLI’s help command succeeds and lists `typegen`.
+9. Runs `next typegen` if the root `package.json` declares `next` in `dependencies` or `devDependencies`, the worktree has an `app` or `pages` directory at the root or under `src/`, and the installed CLI’s help command succeeds and lists `typegen`.
 10. Opens the new worktree if you passed `--app` or `--open`.
 
 Pass `--no-copy` to skip copying untracked and ignored local files. Combine it with `--no-setup` to create a worktree without copying local files or running project setup.

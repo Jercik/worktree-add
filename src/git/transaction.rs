@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use anyhow::{Context, Result, bail, ensure};
 use same_file::Handle;
 
-use super::config::BranchConfig;
+use super::config::{PendingTracking, TrackingChange};
 use super::{
     Source, WorktreePlan, Worktrees, command, commit, interruptible_output, local_ref, origin_ref,
     output_without_cancellation, run,
@@ -14,10 +14,9 @@ use super::{
 use crate::files::tracked;
 use crate::{Logger, check_interrupted};
 
-struct CreatedBranch {
+struct CreatedBranch<'a> {
     start: String,
-    before: BranchConfig,
-    after: Option<BranchConfig>,
+    tracking: Option<TrackingChange<'a>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,15 +32,12 @@ impl WorktreePlan {
         let dest = &self.destination;
         check_interrupted()?;
         if log.dry_run {
-            let destination = dest.display();
-            let equivalent = match self.source {
-                Source::Local { .. } => format!("git worktree add -- {destination} {branch}"),
-                Source::Origin => {
-                    format!("git worktree add --track -b {branch} -- {destination} origin/{branch}")
-                }
-                Source::Head => format!("git worktree add -b {branch} -- {destination}"),
+            let source = match self.source {
+                Source::Local { .. } => format!("local branch {branch}"),
+                Source::Origin => format!("new branch {branch} tracking origin/{branch}"),
+                Source::Head => format!("new branch {branch} from HEAD"),
             };
-            log.preview(format!("Equivalent checkout: {equivalent}"))?;
+            log.preview(format!("Checkout: {source}. Destination: {dest:?}"))?;
             return after_checkout();
         }
         let worktrees = Worktrees::read(root)?;
@@ -130,9 +126,9 @@ impl WorktreePlan {
         Ok(())
     }
 
-    fn prepare_branch(
-        &self,
-        created: &mut Option<CreatedBranch>,
+    fn prepare_branch<'a>(
+        &'a self,
+        created: &mut Option<CreatedBranch<'a>>,
         log: &Logger,
     ) -> Result<Checkout> {
         let root = &self.root;
@@ -165,8 +161,7 @@ impl WorktreePlan {
             );
             return Ok(Checkout::Unborn);
         };
-        let expected = BranchConfig::expected_tracking(root, branch, &self.source)?;
-        let before = BranchConfig::read(root, branch)?;
+        let pending = PendingTracking::capture(self)?;
         let branch_command = |args: &[&str]| {
             log.step(format!("git {}", args.join(" ")));
             output_without_cancellation(command(root).args(args)).map(|_| ())
@@ -179,8 +174,7 @@ impl WorktreePlan {
         }
         let created = created.insert(CreatedBranch {
             start,
-            before,
-            after: None,
+            tracking: None,
         });
         let tracking = if matches!(self.source, Source::Origin) {
             branch_command(&[
@@ -192,7 +186,7 @@ impl WorktreePlan {
         } else {
             Ok(())
         };
-        created.after = Some(expected.confirmed(root, branch)?);
+        created.tracking = Some(pending.confirm()?);
         tracking?;
         Ok(Checkout::Existing)
     }
@@ -226,7 +220,7 @@ impl WorktreePlan {
         Ok(())
     }
 
-    fn delete_created_branch(&self, created: &CreatedBranch, log: &Logger) -> Result<()> {
+    fn delete_created_branch(&self, created: &CreatedBranch<'_>, log: &Logger) -> Result<()> {
         let branch = &self.branch;
         let reference = local_ref(branch);
         let Some(current) = commit(&self.root, &reference)? else {
@@ -246,15 +240,10 @@ impl WorktreePlan {
             log.warn(format!(
                 "Deleted branch '{branch}', which this run created."
             ));
-            let after = created.after.as_ref().context(
+            let tracking = created.tracking.as_ref().context(
                 "Could not verify branch configuration after creation; leaving it untouched",
             )?;
-            let before = &created.before;
-            if let Err(error) = before.restore(&self.root, branch, after) {
-                bail!(
-                    "Failed to restore the config of branch '{branch}': {error:#}. Its tracking values before this run: {before:?}"
-                );
-            }
+            tracking.restore()?;
         }
         Ok(())
     }

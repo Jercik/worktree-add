@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 use crate::{Logger, check_interrupted, process};
-use manager::{CommandLine, detect};
+use manager::CommandLine;
 
 fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
     let status =
@@ -48,30 +48,42 @@ fn read_manifest(cwd: &Path) -> Result<Option<Map<String, Value>>> {
         .with_context(|| format!("Invalid manifest {}", path.display()))
 }
 
-fn is_next_app(cwd: &Path, pkg: &Map<String, Value>) -> Result<bool> {
-    let next = ["dependencies", "devDependencies"]
-        .into_iter()
-        .filter_map(|section| pkg.get(section)?.get("next"))
-        .find(|version| !version.is_null());
-    if next.and_then(Value::as_str).is_none_or(str::is_empty) {
-        return Ok(false);
+struct Project<'a> {
+    root: &'a Path,
+    manifest: Map<String, Value>,
+}
+
+impl<'a> Project<'a> {
+    fn load(root: &'a Path) -> Result<Option<Self>> {
+        Ok(read_manifest(root)?.map(|manifest| Self { root, manifest }))
     }
-    for route in ["app", "pages", "src/app", "src/pages"] {
-        let path = cwd.join(route);
-        match fs::metadata(&path) {
-            Ok(meta) if meta.is_dir() => return Ok(true),
-            Ok(_) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot inspect {}", path.display()));
+
+    fn is_next_app(&self) -> Result<bool> {
+        let next = ["dependencies", "devDependencies"]
+            .into_iter()
+            .filter_map(|section| self.manifest.get(section)?.get("next"))
+            .find(|version| !version.is_null());
+        if next.and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Ok(false);
+        }
+        for route in ["app", "pages", "src/app", "src/pages"] {
+            let path = self.root.join(route);
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => return Ok(true),
+                Ok(_) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(error) => {
+                    return Err(error)
+                        .with_context(|| format!("Cannot inspect {}", path.display()));
+                }
             }
         }
+        Ok(false)
     }
-    Ok(false)
 }
 
 fn offers_typegen(help: &[u8]) -> bool {
@@ -83,25 +95,24 @@ fn offers_typegen(help: &[u8]) -> bool {
 pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     if log.dry_run {
         log.preview("Would install dependencies if the new worktree has a package.json.")?;
-        log.preview("Would run next typegen if the worktree root declares Next.js, has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")?;
+        log.preview("Would run next typegen if the root package.json declares next in dependencies or devDependencies, the worktree has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")?;
         return Ok(());
     }
-    let Some(manifest) = read_manifest(destination)? else {
+    let Some(project) = Project::load(destination)? else {
         return Ok(());
     };
-    let manager = detect(destination, &manifest)?;
-    let install = manager.install(destination)?.command_line();
+    let install = project.install_command()?;
     check_interrupted()?;
     log.step(format!("Running {install} …"));
     execute(destination, &install)?;
-    let Some(updated) = read_manifest(destination)? else {
+    let Some(updated) = Project::load(destination)? else {
         return Ok(());
     };
-    if !is_next_app(destination, &updated)? {
+    if !updated.is_next_app()? {
         return Ok(());
     }
     log.step("Checking Next.js CLI typegen support …");
-    let manager = detect(destination, &updated)?;
+    let manager = updated.manager()?;
     let help = manager.next("--help");
     log.step(format!("Running {help} …"));
     let output = process::output(help.command(destination).stdin(std::process::Stdio::null()));
@@ -135,10 +146,11 @@ mod tests {
             r#"{"devDependencies":{"next":"16"}}"#,
         )?;
         fs::create_dir_all(root.path().join("src/pages"))?;
-        assert!(is_next_app(
-            root.path(),
-            &read_manifest(root.path())?.expect("fixture manifest")
-        )?);
+        assert!(
+            Project::load(root.path())?
+                .expect("fixture manifest")
+                .is_next_app()?
+        );
         Ok(())
     }
 
@@ -152,10 +164,11 @@ mod tests {
         fs::create_dir_all(root.path().join("apps/site/app"))?;
         fs::write(root.path().join("src"), "not a directory")?;
         fs::write(root.path().join("app"), "not a directory")?;
-        assert!(!is_next_app(
-            root.path(),
-            &read_manifest(root.path())?.expect("fixture manifest")
-        )?);
+        assert!(
+            !Project::load(root.path())?
+                .expect("fixture manifest")
+                .is_next_app()?
+        );
         Ok(())
     }
 
@@ -164,10 +177,11 @@ mod tests {
         let root = tempdir()?;
         fs::write(root.path().join("package.json"), "{}")?;
         fs::create_dir(root.path().join("pages"))?;
-        assert!(!is_next_app(
-            root.path(),
-            &read_manifest(root.path())?.expect("fixture manifest")
-        )?);
+        assert!(
+            !Project::load(root.path())?
+                .expect("fixture manifest")
+                .is_next_app()?
+        );
         Ok(())
     }
 
