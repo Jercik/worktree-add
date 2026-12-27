@@ -1,9 +1,9 @@
 disallowed-methods = [
-    { path = "core::option::Option::unwrap_unchecked", reason = "None causes undefined behavior; match the option or use expect" },
-    { path = "core::result::Result::unwrap_unchecked", reason = "Err causes undefined behavior; propagate the error or use expect" },
-    { path = "core::result::Result::unwrap_err_unchecked", reason = "Ok causes undefined behavior; match the result or use expect_err" },
-    { path = "core::hint::unreachable_unchecked", reason = "reaching this point is undefined behavior; use an exhaustive match or unreachable!" },
-    { path = "core::hint::assert_unchecked", reason = "a false condition causes undefined behavior; use assert!" },
-    { path = "std::env::set_var", reason = "changing the process environment can race with readers; pass the value directly or use Command::env" },
-    { path = "std::env::remove_var", reason = "changing the process environment can race with readers; use Command::env_remove to unset a variable for a child process" },
+    { path = "core::option::Option::unwrap_unchecked", reason = "unwrapping `None` without a check is undefined behavior; match the option or use `expect`" },
+    { path = "core::result::Result::unwrap_unchecked", reason = "unwrapping `Err` without a check is undefined behavior; propagate the error or use `expect`" },
+    { path = "core::result::Result::unwrap_err_unchecked", reason = "extracting an error from `Ok` without a check is undefined behavior; match the result or use `expect_err`" },
+    { path = "core::hint::unreachable_unchecked", reason = "reaching this point is undefined behavior; use an exhaustive match or `unreachable!`" },
+    { path = "core::hint::assert_unchecked", reason = "a false condition causes undefined behavior; use `assert!`" },
+    { path = "std::env::set_var", reason = "changing the process environment can race with readers; pass the value directly or use `Command::env` for a child process" },
+    { path = "std::env::remove_var", reason = "changing the process environment can race with readers; use `Command::env_remove` to unset a variable for a child process" },
 ]

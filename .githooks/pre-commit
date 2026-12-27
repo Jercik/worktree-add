@@ -87,6 +87,7 @@ done
 git --git-dir="$git_common_dir" -c worktree.useRelativePaths=false -c core.hooksPath=/dev/null -c core.sparseCheckout=false worktree add --quiet --detach "$snapshot/tree" "$snapshot_commit"
 (
   cd "$snapshot/tree"
+  unset CLIPPY_CONF_DIR
   export RUSTUP_AUTO_INSTALL="0" RUSTUP_TOOLCHAIN="1.99.1" RUSTC="rustc"
   if command -v rustup >/dev/null 2>&1; then
     pinned_cargo=$(rustup which --toolchain "$RUSTUP_TOOLCHAIN" cargo) || {
