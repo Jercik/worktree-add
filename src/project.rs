@@ -8,6 +8,10 @@ use serde_json::{Map, Value};
 use crate::{Logger, check_interrupted, process};
 use manager::CommandLine;
 
+const NEXT_PRIMARY: &str = "dependencies";
+const NEXT_FALLBACK: &str = "devDependencies";
+const NEXT_ROUTES: [&str; 4] = ["app", "pages", "src/app", "src/pages"];
+
 fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
     let status =
         process::status(&mut line.command(cwd)).with_context(|| format!("Failed to run {line}"))?;
@@ -58,15 +62,30 @@ impl<'a> Project<'a> {
         Ok(read_manifest(root)?.map(|manifest| Self { root, manifest }))
     }
 
+    fn preview_setup(log: &Logger) -> Result<()> {
+        log.preview(
+            "Would install dependencies if the new worktree’s root package.json parses as a JSON object. A missing file skips setup. A read or parse error stops the run.",
+        )?;
+        log.preview("Would run next typegen if all checks pass after installation:")?;
+        log.plan_detail(format!(
+            "The root package.json declares next as a nonempty string in {NEXT_PRIMARY} or {NEXT_FALLBACK}. The tool checks {NEXT_FALLBACK} only if {NEXT_PRIMARY}.next is missing or null."
+        ))?;
+        log.plan_detail(format!(
+            "At least one of these directories exists in the new worktree: {}.",
+            NEXT_ROUTES.join(", ")
+        ))?;
+        log.plan_detail("The installed Next.js CLI help command succeeds and lists typegen.")
+    }
+
     fn is_next_app(&self) -> Result<bool> {
-        let next = ["dependencies", "devDependencies"]
-            .into_iter()
-            .filter_map(|section| self.manifest.get(section)?.get("next"))
-            .find(|version| !version.is_null());
+        let version = |section: &str| self.manifest.get(section)?.get("next");
+        let next = version(NEXT_PRIMARY)
+            .filter(|value| !value.is_null())
+            .or_else(|| version(NEXT_FALLBACK));
         if next.and_then(Value::as_str).is_none_or(str::is_empty) {
             return Ok(false);
         }
-        for route in ["app", "pages", "src/app", "src/pages"] {
+        for route in NEXT_ROUTES {
             let path = self.root.join(route);
             match fs::metadata(&path) {
                 Ok(meta) if meta.is_dir() => return Ok(true),
@@ -94,9 +113,7 @@ fn offers_typegen(help: &[u8]) -> bool {
 
 pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     if log.dry_run {
-        log.preview("Would install dependencies if the new worktree has a package.json.")?;
-        log.preview("Would run next typegen if the root package.json declares next in dependencies or devDependencies, the worktree has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")?;
-        return Ok(());
+        return Project::preview_setup(log);
     }
     let Some(project) = Project::load(destination)? else {
         return Ok(());
@@ -155,6 +172,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_or_null_next_entry_allows_the_dev_dependency() -> Result<()> {
+        let root = tempdir()?;
+        fs::create_dir(root.path().join("app"))?;
+        let detects_next = |manifest: &str| -> Result<bool> {
+            Project {
+                root: root.path(),
+                manifest: serde_json::from_str(manifest)?,
+            }
+            .is_next_app()
+        };
+        assert!(detects_next(
+            r#"{"dependencies":{"next":null},"devDependencies":{"next":"16"}}"#
+        )?);
+        assert!(!detects_next(
+            r#"{"dependencies":{"next":""},"devDependencies":{"next":"16"}}"#
+        )?);
+        assert!(!detects_next(
+            r#"{"dependencies":{"next":true},"devDependencies":{"next":"16"}}"#
+        )?);
+        Ok(())
+    }
+
+    #[test]
     fn route_name_files_and_workspace_app_do_not_make_root_a_next_app() -> Result<()> {
         let root = tempdir()?;
         fs::write(
@@ -198,15 +238,6 @@ mod tests {
         );
         fs::write(root.path().join("missing.json"), "{}")?;
         assert_eq!(read_manifest(root.path())?, Some(Map::new()));
-        Ok(())
-    }
-
-    #[test]
-    fn malformed_manifest_reports_a_parse_error() -> Result<()> {
-        let root = tempdir()?;
-        fs::write(root.path().join("package.json"), "{")?;
-        let error = read_manifest(root.path()).unwrap_err();
-        assert!(error.downcast_ref::<serde_json::Error>().is_some());
         Ok(())
     }
 

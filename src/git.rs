@@ -180,7 +180,7 @@ fn os_string(bytes: &[u8]) -> Result<OsString> {
     }
 }
 
-fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
+pub(crate) fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
     let output = output_without_cancellation(command(cwd).args(args))?;
     let path = output.strip_suffix(b"\n").unwrap_or(&output);
     #[cfg(windows)]

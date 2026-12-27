@@ -367,12 +367,7 @@ fn staging_directory(destination: &Path) -> Result<Option<TempDir>> {
     if !find_metadata(destination, &["-prune", "-acl", "-print"])?.is_empty() {
         return Ok(None);
     }
-    let admin = output_without_cancellation(
-        command(destination).args(["rev-parse", "--absolute-git-dir"]),
-    )?;
-    let path = Path::new(std::ffi::OsStr::from_bytes(
-        admin.strip_suffix(b"\n").unwrap_or(&admin),
-    ));
+    let path = crate::git::path_output(destination, &["rev-parse", "--absolute-git-dir"])?;
     tempfile::Builder::new()
         .prefix("clone-")
         .tempdir_in(path)

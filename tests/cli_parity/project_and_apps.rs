@@ -45,7 +45,7 @@ fn failed_help_probe_warns_without_undoing_the_checkout() {
         r#"
 case "$*" in
     'install --frozen-lockfile') exit 0 ;;
-    'exec next --help') printf '%s\n' '  typegen [directory]'; exit 1 ;;
+    'exec next --help') printf '%s\n' '  typegen [directory]'; touch probed-help; exit 1 ;;
     *) exit 2 ;;
 esac"#,
     );
@@ -53,12 +53,9 @@ esac"#,
     assert!(String::from_utf8_lossy(&output.stderr).contains(
         "Skipping next typegen: could not confirm support from the installed Next.js CLI."
     ));
-    assert!(
-        repo.sandbox
-            .path()
-            .join("sample project-topic/app/layout.ts")
-            .is_file()
-    );
+    let checkout = repo.sandbox.path().join("sample project-topic");
+    assert!(checkout.join("probed-help").is_file());
+    assert!(checkout.join("app/layout.ts").is_file());
 }
 
 #[test]
@@ -112,7 +109,7 @@ test "$1" = '-a'
 case "$2" in
     'Example Editor') printf '%s\n' 'launched' > "$3/editor" ;;
     'Missing --flag') printf '%s\n' 'not installed' >&2; exit 1 ;;
-    *) printf '%s\n' 'unexpected app name' >&2; exit 1 ;;
+    *) : > "$HOME/unexpected-launch"; exit 1 ;;
 esac"#,
     );
     let output = repo
@@ -135,6 +132,7 @@ esac"#,
     assert!(stderr.contains(r#"Failed to open "Missing --flag": not installed."#));
     assert!(stderr.contains("application arguments are not supported"));
     assert!(stderr.contains("contains control characters"));
+    assert!(!repo.sandbox.path().join("unexpected-launch").exists());
     assert_eq!(
         fs::read(repo.sandbox.path().join("sample project-topic/editor")).unwrap(),
         b"launched\n"
@@ -145,20 +143,40 @@ esac"#,
 #[test]
 fn unavailable_executable_and_rejected_control_character_leave_the_checkout_in_place() {
     let repo = Repo::new();
-    let output = repo.run(
-        &[
+    executable(&repo, "Bad\u{85}", "echo unexpected-launch >&3");
+    executable(&repo, "fixture-editor", "echo editor-launched >&3");
+    // Detached launchers inherit fd 3, so output() waits for their markers before returning.
+    let output = repo
+        .command("sh")
+        .args([
+            "-c",
+            r#"exec "$@" 3>&1"#,
+            "sh",
+            env!("CARGO_BIN_EXE_worktree-add"),
             "topic",
+            "--verbose",
             "--app",
             "/nonexistent-example/bin/editor --flag",
             "--app",
             "Bad\u{85}",
-        ],
-        0,
+            "--app",
+            "fixture-editor",
+        ])
+        .output()
+        .unwrap();
+    expect_status(&output, 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| line == "editor-launched"),
+        "{stdout}"
     );
+    assert!(!stdout.contains("unexpected-launch"), "{stdout}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains(r#"Failed to open "/nonexistent-example/bin/editor --flag""#));
     assert!(stderr.contains("application arguments are not supported"));
     assert!(stderr.contains("contains control characters"));
+    assert!(stderr.contains(r#"Opening "/nonexistent-example/bin/editor --flag""#));
+    assert!(!stderr.contains(r#"Opening "Bad"#));
     assert!(
         repo.sandbox
             .path()
@@ -167,9 +185,42 @@ fn unavailable_executable_and_rejected_control_character_leave_the_checkout_in_p
     );
 }
 
+fn assert_conditional_setup(stderr: &str) {
+    assert!(
+        stderr.contains(
+            "Would install dependencies if the new worktree’s root package.json parses as a JSON object"
+        ),
+        "{stderr}"
+    );
+    assert!(stderr.contains("A missing file skips setup"), "{stderr}");
+    assert!(
+        stderr.contains("A read or parse error stops the run"),
+        "{stderr}"
+    );
+    let (_, typegen) = stderr
+        .split_once("Would run next typegen if all checks pass after installation")
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        typegen.contains("root package.json declares next as a nonempty string in dependencies or devDependencies"),
+        "{typegen}"
+    );
+    assert!(
+        typegen.contains("checks devDependencies only if dependencies.next is missing or null"),
+        "{typegen}"
+    );
+    assert!(
+        typegen.contains("At least one of these directories exists in the new worktree: app, pages, src/app, src/pages"),
+        "{typegen}"
+    );
+    assert!(
+        typegen.contains("installed Next.js CLI help command succeeds and lists typegen"),
+        "{typegen}"
+    );
+}
+
 #[test]
 fn preview_describes_conditional_setup_without_a_destination() {
-    let repo = next_project();
+    let repo = Repo::new();
     let output = repo.run(&["topic", "--dry-run"], 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -186,11 +237,7 @@ fn preview_describes_conditional_setup_without_a_destination() {
         stderr.contains(&format!("Destination: {sibling:?}")),
         "{stderr}"
     );
-    assert!(stderr.contains("Would install dependencies if the new worktree has a package.json."));
-    assert!(
-        stderr
-            .contains("Would run next typegen if the root package.json declares next in dependencies or devDependencies, the worktree has an app or pages directory at the root or under src/, and the installed CLI help command succeeds and lists typegen.")
-    );
+    assert_conditional_setup(&stderr);
     repo.assert_no_checkout("sample project-topic");
 }
 
@@ -206,6 +253,7 @@ fn replacement_preview_ignores_the_old_destination_when_planning_setup_and_copy(
     let output = repo.run(&["topic", "--yes", "--dry-run"], 0);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("Would copy .env unless its path conflicts with the new checkout."));
+    assert_conditional_setup(&stderr);
     assert!(!stderr.contains("yarn install"));
     assert!(!old.join("version-probed").exists());
     assert_eq!(fs::read(old.join(".env")).unwrap(), b"old");

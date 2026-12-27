@@ -20,7 +20,7 @@ use process::{check_interrupted, interrupted};
     args_override_self = true,
     about,
     version,
-    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. To suppress --open, use --app \"\" without any named --app options.\nRequires Git; project setup also needs a package manager when package.json is present."
+    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. To suppress --open, use --app \"\" without any named --app options.\nRequires Git; project setup also needs a package manager when package.json is present at the new worktree root."
 )]
 struct Options {
     /// Branch name for the worktree
@@ -31,10 +31,10 @@ struct Options {
     /// Open using WORKTREE_ADD_APP or the OS default handler
     #[arg(short, long)]
     open: bool,
-    /// Allow a new branch from HEAD when origin cannot be reached
+    /// Allow a new branch from HEAD without a freshness check if the branch is missing locally and the origin query fails. This still contacts origin and does not bypass fetch failures
     #[arg(long)]
     offline: bool,
-    /// Allow a new branch from HEAD even when behind origin
+    /// Skip checking whether the current branch is behind origin when creating a branch from HEAD
     #[arg(long)]
     allow_stale: bool,
     /// Skip copying untracked and ignored local files
@@ -43,7 +43,7 @@ struct Options {
     /// Skip dependency installation and Next.js type generation
     #[arg(long)]
     no_setup: bool,
-    /// Save staged changes in the destination worktree first: Git may prune its index. Move the existing destination to trash without prompting
+    /// Approve moving an existing destination to trash without prompting. For a linked worktree, you must first back up its staged changes outside that worktree because Git may prune its index
     #[arg(short, long)]
     yes: bool,
     /// Preview the operation without making changes

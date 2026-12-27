@@ -166,10 +166,10 @@ fn yarn_install(cwd: &Path) -> Result<CommandLine> {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim_end()
     );
-    parse_yarn_version(&output.stdout)
+    yarn_install_from_version_output(&output.stdout)
 }
 
-fn parse_yarn_version(stdout: &[u8]) -> Result<CommandLine> {
+fn yarn_install_from_version_output(stdout: &[u8]) -> Result<CommandLine> {
     let version = std::str::from_utf8(stdout)
         .context("Invalid output from yarn --version")?
         .trim();
@@ -195,23 +195,23 @@ mod tests {
 
     #[test]
     fn version_output_must_not_include_a_banner() {
-        assert!(parse_yarn_version(b"2026.12.26 wrapper\n1.22.0\n").is_err());
+        assert!(yarn_install_from_version_output(b"2026.12.26 wrapper\n1.22.0\n").is_err());
     }
 
     #[test]
     fn yarn_flags_require_a_known_major_version() -> Result<()> {
         assert!(
-            parse_yarn_version(b"unknown")
+            yarn_install_from_version_output(b"unknown")
                 .unwrap_err()
                 .to_string()
                 .contains("Invalid version")
         );
         assert_eq!(
-            parse_yarn_version(b"1.22.0\n")?.to_string(),
+            yarn_install_from_version_output(b"1.22.0\n")?.to_string(),
             "yarn install --frozen-lockfile"
         );
         assert_eq!(
-            parse_yarn_version(b"2.0.0")?.to_string(),
+            yarn_install_from_version_output(b"2.0.0")?.to_string(),
             "yarn install --immutable"
         );
         Ok(())
