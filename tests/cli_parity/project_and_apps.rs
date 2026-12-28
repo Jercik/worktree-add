@@ -192,6 +192,18 @@ fn assert_conditional_setup(stderr: &str) {
         ),
         "{stderr}"
     );
+    assert!(
+        stderr.contains("and the detected package manager is supported"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("rush.json or detection reports Rush"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("pass --no-setup and run rush install in the new worktree"),
+        "{stderr}"
+    );
     assert!(stderr.contains("A missing file skips setup"), "{stderr}");
     assert!(
         stderr.contains("A read or parse error stops the run"),

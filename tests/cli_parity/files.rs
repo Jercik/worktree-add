@@ -190,9 +190,13 @@ fn checkout_preserves_git_content_and_metadata_and_isolates_edits() {
 #[test]
 fn checkout_shares_clean_file_data_when_the_volume_and_git_support_it() {
     let repo = Repo::new();
+    fs::write(repo.checkout.join("HEAD"), "shared file\n").unwrap();
+    repo.git(&["add", "--", "HEAD"]);
+    repo.git(&["commit", "-m", "Track a file named HEAD"]);
     fs::write(repo.checkout.join(".env"), "local file\n").unwrap();
     repo.run(&["topic", "--no-setup"], 0);
     let target = repo.sandbox.path().join("sample project-topic");
+    assert_eq!(fs::read(target.join("HEAD")).unwrap(), b"shared file\n");
     super::executable(&repo, "post-checkout", "exit 0");
     let hooks = repo
         .command("git")

@@ -17,7 +17,7 @@ use unicode_normalization::UnicodeNormalization;
 
 use super::nul_fields;
 use crate::Logger;
-use crate::git::{command, output_without_cancellation};
+use crate::git::{command, protected_git_output};
 
 struct Entry {
     path: String,
@@ -55,7 +55,7 @@ fn alias_key(path: &str) -> Result<String> {
 
 fn config(root: &Path, args: &[&str]) -> Result<String> {
     Ok(
-        String::from_utf8(output_without_cancellation(command(root).args(args))?)?
+        String::from_utf8(protected_git_output(command(root).args(args))?)?
             .trim_end()
             .to_owned(),
     )
@@ -83,8 +83,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
     let commit = config(destination, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&commit)
         || !can_seed_checkout(destination)
-        || !output_without_cancellation(command(destination).args(["replace", "--list"]))?
-            .is_empty()
+        || !protected_git_output(command(destination).args(["replace", "--list"]))?.is_empty()
     {
         return Ok(vec![]);
     }
@@ -110,7 +109,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
         return Ok(vec![]);
     }
 
-    let index = output_without_cancellation(command(source).args(["ls-files", "--stage", "-z"]))?;
+    let index = protected_git_output(command(source).args(["ls-files", "--stage", "-z"]))?;
     let mut indexed = HashSet::new();
     for field in nul_fields(&index)? {
         let (header, path) = str::from_utf8(field)?
@@ -122,7 +121,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
             indexed.insert(path);
         }
     }
-    let tree = output_without_cancellation(command(destination).args([
+    let tree = protected_git_output(command(destination).args([
         "ls-tree",
         "-r",
         "-t",
@@ -404,7 +403,7 @@ fn stage_and_publish(
     result
 }
 
-pub(crate) fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<usize> {
+fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<usize> {
     let entries = match candidates(source, destination) {
         Ok(entries) if entries.is_empty() => return Ok(0),
         Ok(entries) => entries,
@@ -434,13 +433,11 @@ pub(crate) fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<us
         &[&index[..], &["-z", "--index-info"]].concat(),
         &input,
     )?;
-    output_without_cancellation(
-        command(destination).args([&index[..], &["-q", "--refresh"]].concat()),
-    )?;
+    protected_git_output(command(destination).args([&index[..], &["-q", "--refresh"]].concat()))?;
     Ok(published.len())
 }
 
-pub(crate) fn can_seed_checkout(root: &Path) -> bool {
+fn can_seed_checkout(root: &Path) -> bool {
     std::env::var_os("GIT_INDEX_FILE").is_none()
         && [
             "post-checkout",
@@ -452,4 +449,40 @@ pub(crate) fn can_seed_checkout(root: &Path) -> bool {
             crate::process::output(command(root).args(["hook", "list", hook]))
                 .is_ok_and(|output| output.status.code() == Some(1))
         })
+}
+
+pub(crate) struct Seeding<'a> {
+    source: &'a Path,
+}
+
+pub(crate) fn prepare<'a>(add: &mut Command, source: &'a Path) -> Option<Seeding<'a>> {
+    if !can_seed_checkout(source) {
+        return None;
+    }
+    add.arg("--no-checkout");
+    Some(Seeding { source })
+}
+
+impl Seeding<'_> {
+    pub fn populate(
+        self,
+        destination: &Path,
+        log: &Logger,
+        verify: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let count = seed(self.source, destination, log)?;
+        verify()?;
+        crate::check_interrupted()?;
+        // --merge leaves a shared file alone if it was edited after publication.
+        let mode = if count == 0 { "--hard" } else { "--merge" };
+        crate::git::interruptible_output(command(destination).args([
+            "reset",
+            mode,
+            "--no-recurse-submodules",
+            "HEAD",
+            "--",
+        ]))?;
+        log.detail(format!("Tracked files sharing disk space: {count}."));
+        Ok(())
+    }
 }

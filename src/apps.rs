@@ -13,13 +13,12 @@ use serde_json::Value;
 use crate::Logger;
 
 #[derive(Debug, PartialEq)]
-enum Target<'a> {
-    None,
+enum Target {
     Default,
-    Apps(Vec<&'a str>),
+    Apps(Vec<String>),
 }
 
-fn app_list<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+fn app_list<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut apps = Vec::new();
     for name in names {
         let name =
@@ -28,22 +27,22 @@ fn app_list<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
             apps.push(name);
         }
     }
-    apps
+    apps.into_iter().map(str::to_owned).collect()
 }
 
-fn target<'a>(options: &'a [String], environment: Option<&'a str>, open: bool) -> Target<'a> {
+fn target(options: &[String], environment: Option<&str>, open: bool) -> Option<Target> {
     let apps = app_list(options.iter().map(String::as_str));
     if !apps.is_empty() {
-        return Target::Apps(apps);
+        return Some(Target::Apps(apps));
     }
     if !open || options.iter().any(String::is_empty) {
-        return Target::None;
+        return None;
     }
     let apps = app_list(environment.unwrap_or_default().split(','));
     if apps.is_empty() {
-        Target::Default
+        Some(Target::Default)
     } else {
-        Target::Apps(apps)
+        Some(Target::Apps(apps))
     }
 }
 
@@ -103,9 +102,19 @@ fn quoted(value: &str) -> String {
     Value::String(value.to_owned()).to_string()
 }
 
-pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) -> Result<()> {
+pub fn launch_step<'a>(
+    destination: &'a Path,
+    apps: &[String],
+    open: bool,
+    log: &'a Logger,
+) -> Option<impl Fn() -> Result<()> + use<'a>> {
     let environment = env::var_os("WORKTREE_ADD_APP");
     let environment = environment.as_ref().map(|value| value.to_string_lossy());
+    let selected = target(apps, environment.as_deref(), open)?;
+    Some(move || open_selected(destination, &selected, log))
+}
+
+fn open_selected(destination: &Path, selected: &Target, log: &Logger) -> Result<()> {
     let path_label = quoted(&destination.to_string_lossy());
     let open_app = |app: Option<&str>| -> Result<()> {
         let app_label = app.map(quoted);
@@ -141,8 +150,7 @@ pub fn open(destination: &Path, apps: &[String], open: bool, log: &Logger) -> Re
         }
         Ok(())
     };
-    match target(apps, environment.as_deref(), open) {
-        Target::None => Ok(()),
+    match selected {
         Target::Default => open_app(None),
         Target::Apps(apps) => apps.iter().try_for_each(|app| open_app(Some(app))),
     }
@@ -157,26 +165,35 @@ mod tests {
         let apps = [" code -w ", "editor,other", "code -w", ""].map(String::from);
         assert_eq!(
             target(&apps, Some("ignored"), false),
-            Target::Apps(vec!["code -w", "editor,other"])
+            Some(Target::Apps(vec!["code -w".into(), "editor,other".into()]))
         );
     }
 
     #[test]
     fn env_is_used_only_with_open() {
-        assert_eq!(target(&[], Some("a,b"), false), Target::None);
+        assert_eq!(target(&[], Some("a,b"), false), None);
         assert_eq!(
             target(&[], Some(" a,,b , a"), true),
-            Target::Apps(vec!["a", "b"])
+            Some(Target::Apps(vec!["a".into(), "b".into()]))
         );
     }
 
     #[test]
     fn explicit_empty_flag_suppresses_open_but_spaces_do_not() {
-        assert_eq!(target(&[String::new()], Some("editor"), true), Target::None);
+        assert_eq!(target(&[String::new()], Some("editor"), true), None);
+        assert!(
+            launch_step(
+                Path::new("."),
+                &[String::new()],
+                true,
+                &Logger::new(false, true)
+            )
+            .is_none()
+        );
         assert_eq!(
             target(&["  ".into()], Some("editor"), true),
-            Target::Apps(vec!["editor"])
+            Some(Target::Apps(vec!["editor".into()]))
         );
-        assert_eq!(target(&[], Some(", ,"), true), Target::Default);
+        assert_eq!(target(&[], Some(", ,"), true), Some(Target::Default));
     }
 }

@@ -38,6 +38,15 @@ impl Repo {
         repo
     }
 
+    #[cfg(unix)]
+    fn intercept_git(&self, body: &str) {
+        executable(
+            self,
+            "git",
+            &format!("\nPATH=${{PATH#*:}}\n{body}\nexec git \"$@\"\n"),
+        );
+    }
+
     fn command(&self, name: &str) -> Command {
         let bin = self.sandbox.path().join("bin");
         let system_path = env::var_os("PATH").unwrap();
@@ -118,6 +127,25 @@ fn executable(repo: &Repo, name: &str, body: &str) {
 }
 
 #[test]
+fn missing_destination_registered_on_another_branch_reports_prune_advice() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "other", "../sample project-topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::rename(&target, repo.sandbox.path().join("moved")).unwrap();
+    let output = repo.run(&["topic", "--offline", "--dry-run"], 1);
+    let advice = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        advice.contains("is missing") && advice.contains("git worktree prune --dry-run --verbose"),
+        "{advice}"
+    );
+    assert!(
+        repo.git(&["worktree", "list", "--porcelain"])
+            .contains("branch refs/heads/other")
+    );
+    assert!(!target.exists());
+}
+
+#[test]
 fn creates_a_sibling_from_a_subdirectory_and_keeps_source_edits_out_of_tracked_files() {
     let repo = Repo::new();
     fs::create_dir(repo.checkout.join("sub")).unwrap();
@@ -158,7 +186,13 @@ fn creates_a_sibling_from_a_subdirectory_and_keeps_source_edits_out_of_tracked_f
     assert!(!target.join("sub/dist").exists());
 
     let repeated = repo.run(&["refs/heads/origin/topic"], 1);
-    assert!(String::from_utf8_lossy(&repeated.stderr).contains("already checked out"));
+    let advice = String::from_utf8_lossy(&repeated.stderr);
+    assert!(
+        advice.contains("already checked out")
+            && advice.contains("git worktree prune --dry-run --verbose")
+            && advice.contains("every listed registration is safe to discard"),
+        "{advice}"
+    );
 }
 
 #[cfg(unix)]
@@ -218,6 +252,32 @@ fn invalid_options_report_errors_on_stderr_and_do_not_create_a_branch() {
 }
 
 #[test]
+fn preview_includes_the_plan_after_conditional_replacement() {
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "local").unwrap();
+    let output = repo.run(&["topic", "--dry-run", "--no-copy", "--no-setup"], 0);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("Re-run without --dry-run and with --yes"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("With approval, would move"), "{stderr}");
+    assert_eq!(
+        stderr.matches("Back up staged changes").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("Checkout:"), "{stderr}");
+    assert!(stderr.contains("Would skip project setup"), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"local");
+    assert!(!target.join(".git").exists());
+    assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+}
+
+#[test]
 fn preview_shows_remote_tracking_and_local_copies_without_fetching_or_creating() {
     let repo = Repo::new();
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
@@ -232,6 +292,44 @@ fn preview_shows_remote_tracking_and_local_copies_without_fetching_or_creating()
     assert!(stderr.contains("Would copy .env"));
     assert_eq!(repo.git(&["branch", "-a", "--list", "*topic"]), "");
     repo.assert_no_checkout("sample project-topic");
+}
+
+#[test]
+fn a_symbolic_remote_destination_cannot_advance_the_checked_out_branch() {
+    let repo = Repo::new();
+    let start = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["commit", "--allow-empty", "-m", "next"]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["reset", "--keep", &start]);
+    repo.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/topic",
+        "refs/heads/main",
+    ]);
+    let output = repo.run(&["topic", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("symbolic fetch destination 'refs/remotes/origin/topic'")
+    );
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), start);
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[test]
+#[cfg(unix)]
+fn preview_accepts_a_branch_with_a_dot_at_the_end_of_a_parent_component() {
+    let repo = Repo::new();
+    repo.git(&["branch", "foo./bar"]);
+    repo.run(&["--dry-run", "foo./bar"], 0);
+}
+
+#[test]
+fn preview_does_not_offer_to_replace_a_directory_blocked_by_a_symbolic_parent() {
+    let repo = Repo::new();
+    repo.git(&["symbolic-ref", "refs/heads/base", "refs/heads/missing"]);
+    fs::create_dir(repo.sandbox.path().join("sample project-base-child")).unwrap();
+    let output = repo.run(&["--yes", "--dry-run", "base/child"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic local branch 'base'"));
 }
 
 #[test]
@@ -376,7 +474,17 @@ fn a_branch_checked_out_elsewhere_during_setup_is_not_deleted() {
     repo.npm("git checkout --quiet --detach\ngit worktree add --quiet ../rescue topic\nexit 27");
     let output = repo.run(&["topic"], 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("27"));
-    repo.assert_no_checkout("sample project-topic");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("leaving the checkout untouched"));
+    assert_eq!(
+        repo.git(&[
+            "-C",
+            "../sample project-topic",
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD"
+        ]),
+        "HEAD"
+    );
     assert_eq!(
         repo.git(&["-C", "../rescue", "symbolic-ref", "HEAD"]),
         "refs/heads/topic"
@@ -392,6 +500,13 @@ fn a_failed_run_cleans_up_after_its_stderr_reader_closes() {
         r#": > "$HOME/setup-started"
 exit 1"#,
     );
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["config", "branch.topic.remote", "previous"]);
+    repo.intercept_git(
+        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: rollback' ]; then
+    printf 'rollback diagnostic\n' >&2
+fi"#,
+    );
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = repo.cli().arg("topic").stderr(writer).output().unwrap();
@@ -399,6 +514,10 @@ exit 1"#,
     assert!(repo.sandbox.path().join("setup-started").is_file());
     repo.assert_no_checkout("sample project-topic");
     assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+    assert_eq!(
+        repo.git(&["config", "--get-all", "branch.topic.remote"]),
+        "previous"
+    );
 }
 
 #[cfg(unix)]
@@ -510,7 +629,7 @@ fn ci_refuses_to_prompt_even_with_interactive_terminal_input() {
         stderr.contains("disabled in CI")
             && stderr
                 .split_once("--yes")
-                .is_some_and(|(warning, _)| warning.contains("save staged changes")),
+                .is_some_and(|(warning, _)| warning.contains("staged changes")),
         "{stderr}"
     );
     assert!(!stderr.contains("[y/N]"), "{stderr}");
@@ -526,7 +645,26 @@ fn refusal_to_replace_an_existing_directory_does_not_fast_forward_the_local_bran
     fs::create_dir(&target).unwrap();
     fs::write(target.join("keep"), "existing content").unwrap();
     let refused = repo.run(&["topic"], 1);
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("non-interactive"));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("non-interactive"));
+    let (warning, _) = stderr
+        .split_once("Re-run with --yes")
+        .expect("approval instructions");
+    assert!(
+        warning.contains("Different branches can share a destination.")
+            && warning.contains("Check the path with --dry-run"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Destination {:?} already exists.",
+            PathBuf::from(repo.git(&["rev-parse", "--show-toplevel"]))
+                .parent()
+                .unwrap()
+                .join("sample project-topic")
+        )),
+        "{stderr}"
+    );
     assert_eq!(repo.git(&["log", "-1", "--format=%s", "topic"]), "base");
     assert_eq!(fs::read(target.join("keep")).unwrap(), b"existing content");
 }
@@ -576,6 +714,8 @@ mod git_rollback;
 fn replacing_a_registered_destination_saves_local_files_in_the_trash() {
     let repo = Repo::new();
     let name = "sample project-topic";
+    repo.git(&["worktree", "add", "-b", "unrelated", "../stale"]);
+    fs::remove_dir_all(repo.sandbox.path().join("stale")).unwrap();
     repo.git(&[
         "worktree",
         "add",
@@ -588,6 +728,10 @@ fn replacing_a_registered_destination_saves_local_files_in_the_trash() {
 
     repo.run(&["topic", "--yes", "--no-setup"], 0);
 
+    assert!(
+        repo.git(&["worktree", "list", "--porcelain"])
+            .contains("branch refs/heads/unrelated\n")
+    );
     let trash = repo.sandbox.path().join("data/Trash/files").join(name);
     assert_eq!(fs::read(trash.join("unsaved")).unwrap(), b"local data");
     assert!(!destination.join("unsaved").exists());
@@ -633,6 +777,32 @@ fn an_unwritable_preview_is_a_failure() {
     repo.assert_no_checkout("sample project-topic");
 }
 
+#[test]
+fn help_lists_the_precautions_before_unattended_replacement() {
+    for flag in ["-h", "--help"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_worktree-add"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        expect_status(&output, 0);
+        let help = String::from_utf8(output.stdout).unwrap();
+        let (_, warnings) = help.split_once("Before using --yes:").unwrap();
+        let mut lines = warnings
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| !line.is_empty());
+        for prefix in [
+            "- Preview with --dry-run.",
+            "- Check for worktrees of other repositories",
+            "Their locks",
+            "- Back up any linked worktree",
+            "This flag moves the destination to trash",
+        ] {
+            assert!(lines.next().unwrap().starts_with(prefix), "{warnings}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn help_fails_when_the_reader_has_closed_the_pipe() {
@@ -645,4 +815,1398 @@ fn help_fails_when_the_reader_has_closed_the_pipe() {
         .unwrap();
     expect_status(&output, 141);
     assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn a_locked_destination_is_not_a_replacement_candidate() {
+    let repo = Repo::new();
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "previous",
+        "../sample project-topic",
+    ]);
+    repo.git(&[
+        "worktree",
+        "lock",
+        "--reason",
+        "offline",
+        "../sample project-topic",
+    ]);
+    let result = repo.run(&["topic", "--yes", "--dry-run"], 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("locked worktree"));
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/previous"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_changed_head_cannot_supply_an_unchecked_start() {
+    for change in [
+        "git commit -q --allow-empty -m moved",
+        "git switch -q feature",
+    ] {
+        let repo = Repo::new();
+        repo.git(&["branch", "feature"]);
+        repo.git(&["commit", "--allow-empty", "-m", "remote tip"]);
+        repo.git(&["push", "origin", "HEAD:refs/heads/feature"]);
+        repo.git(&["reset", "--soft", "feature"]);
+        repo.git(&["push", "origin", "main"]);
+        repo.intercept_git(r#"if [ "$1" = config ] && [ "${3:-}" = branch.autoSetupMerge ] && [ ! -e "$HOME/moved" ]; then
+    touch "$HOME/moved"
+    CHANGE
+fi"#
+            .replace("CHANGE", change)
+            .as_str(),
+        );
+        let destination = repo.sandbox.path().join("sample project-topic");
+        let mut cli = repo.cli();
+        #[cfg(target_os = "linux")]
+        {
+            fs::create_dir(&destination).unwrap();
+            fs::write(destination.join("keep"), "valuable").unwrap();
+            cli.arg("--yes");
+        }
+        let result = cli
+            .args(["topic", "--no-setup", "--no-copy"])
+            .output()
+            .unwrap();
+        expect_status(&result, 1);
+        assert!(String::from_utf8_lossy(&result.stderr).contains("HEAD changed"));
+        assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+        assert!(
+            !repo
+                .git(&["worktree", "list", "--porcelain"])
+                .contains("sample project-topic")
+        );
+        #[cfg(target_os = "linux")]
+        assert_eq!(fs::read(destination.join("keep")).unwrap(), b"valuable");
+        #[cfg(not(target_os = "linux"))]
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
+fn replacing_a_parent_preserves_its_registered_child() {
+    let repo = Repo::new();
+    let child = "../sample project-topic/child";
+    repo.git(&["worktree", "add", "-b", "nested", child]);
+    #[cfg(target_os = "linux")]
+    let result = repo.run(&["topic", "--yes", "--no-setup", "--no-copy"], 1);
+    #[cfg(not(target_os = "linux"))]
+    let result = repo.run(&["topic", "--no-setup", "--no-copy"], 1);
+
+    assert!(String::from_utf8_lossy(&result.stderr).contains("contains a registered worktree"));
+    assert_eq!(
+        repo.git(&["-C", child, "symbolic-ref", "HEAD"]),
+        "refs/heads/nested"
+    );
+    assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_offline_start_does_not_require_a_utf8_branch_name() {
+    use std::os::unix::ffi::OsStrExt;
+    let repo = Repo::new();
+    repo.git(&["remote", "remove", "origin"]);
+    let output = repo
+        .command("git")
+        .args(["switch", "-c"])
+        .arg(std::ffi::OsStr::from_bytes(b"feature-\xff"))
+        .output()
+        .unwrap();
+    expect_status(&output, 0);
+    repo.git(&[
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-m",
+        "unique branch tip",
+    ]);
+    let expected = repo.git(&["rev-parse", "HEAD"]);
+    repo.run(&["topic", "--offline", "--no-setup", "--no-copy"], 0);
+    assert_eq!(repo.git(&["rev-parse", "topic"]), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_concurrent_branch_update_blocks_checkout_and_survives_rollback() {
+    let repo = Repo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "next"]);
+    repo.hook("touch \"$HOME/checked-out\"");
+    repo.intercept_git(
+        r#"if [ "$1" = branch ] && [ "${2:-}" = --no-track ] && [ "${4:-}" = topic ]; then
+    git "$@"
+    git update-ref refs/heads/topic HEAD^
+    exit 0
+fi"#,
+    );
+    let output = repo.run(&["topic", "--no-setup", "--no-copy"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no longer matches the planned start")
+    );
+    assert!(!repo.sandbox.path().join("checked-out").exists());
+    repo.assert_no_checkout("sample project-topic");
+    assert_eq!(
+        repo.git(&["rev-parse", "topic"]),
+        repo.git(&["rev-parse", "HEAD^"])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_acquired_after_planning_prevents_replacement() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    repo.intercept_git(
+        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: reserve' ]; then
+    git worktree lock "../sample project-topic"
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("locked worktree"),
+        "{output:?}"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/old"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_branch_checked_out_during_planning_protects_the_destination() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    let destination = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("keep"), "valuable").unwrap();
+    repo.intercept_git(
+        r#"if [ "$1" = ls-remote ]; then
+    git worktree add -q ../later topic
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already checked out"));
+    assert_eq!(fs::read(destination.join("keep")).unwrap(), b"valuable");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_a_linked_worktree_saves_its_index_and_submodule_repository() {
+    let repo = Repo::new();
+    repo.git(&["push", "-u", "origin", "main"]);
+    repo.git(&[
+        "-C",
+        "../upstream.git",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/main",
+    ]);
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    let admin = PathBuf::from(repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]));
+    repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "submodule",
+        "add",
+        "../upstream.git",
+        "child",
+    ]);
+    let child = repo.git(&["-C", "../sample project-topic/child", "rev-parse", "HEAD"]);
+    fs::write(target.join("tracked.txt"), "staged").unwrap();
+    repo.git(&["-C", "../sample project-topic", "add", "tracked.txt"]);
+    let index = fs::read(admin.join("index")).unwrap();
+    fs::write(target.join("tracked.txt"), "unstaged").unwrap();
+    repo.run(&["topic", "--yes", "--no-setup"], 0);
+    let trash = repo.sandbox.path().join("data/Trash/files");
+    let saved = trash.join(admin.file_name().unwrap());
+    assert_eq!(fs::read(saved.join("index")).unwrap(), index);
+    let git_dir = saved.join("modules/child");
+    let git_dir = git_dir.to_str().unwrap();
+    assert_eq!(
+        repo.git(&[
+            "--git-dir",
+            git_dir,
+            "--work-tree",
+            ".",
+            "rev-parse",
+            "HEAD"
+        ]),
+        child
+    );
+    assert_eq!(
+        repo.git(&[
+            "--git-dir",
+            git_dir,
+            "--work-tree",
+            ".",
+            "cat-file",
+            "-t",
+            &child
+        ]),
+        "commit"
+    );
+    assert_eq!(
+        fs::read(trash.join("sample project-topic/tracked.txt")).unwrap(),
+        b"unstaged"
+    );
+    assert_eq!(
+        fs::read(trash.join("sample project-topic/child/tracked.txt")).unwrap(),
+        b"committed\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linked_worktree_with_a_missing_git_file_keeps_its_registration_in_place() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let admin = PathBuf::from(repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]));
+    fs::remove_file(repo.sandbox.path().join("sample project-topic/.git")).unwrap();
+    let index = fs::read(admin.join("index")).unwrap();
+    let result = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert_eq!(fs::read(admin.join("index")).unwrap(), index);
+    assert_eq!(
+        fs::read(repo.sandbox.path().join("sample project-topic/tracked.txt")).unwrap(),
+        b"committed\n"
+    );
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("Missing linked worktree file")
+            && message.contains("git worktree prune --dry-run --verbose"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read(admin.join("HEAD")).unwrap(),
+        b"ref: refs/heads/old\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_during_retirement_keeps_the_restored_checkout_and_ignored_files() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::write(repo.checkout.join(".git/info/exclude"), "ignored\n").unwrap();
+    fs::write(target.join("ignored"), "valuable").unwrap();
+    repo.intercept_git(
+        r#"saved="$XDG_DATA_HOME/Trash/files/sample project-topic"
+if [ -d "$saved" ]; then
+    target="../sample project-topic"
+    if [ -d "$target" ]; then rmdir "$target"; fi
+    mv "$saved" "$target"
+    touch "$HOME/restored"
+fi"#,
+    );
+    repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(repo.sandbox.path().join("restored").exists());
+    assert_eq!(fs::read(target.join("ignored")).unwrap(), b"valuable");
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/old"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_that_git_does_not_list_still_protects_the_registration() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let admin = PathBuf::from(repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]));
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -d "$XDG_DATA_HOME/Trash/files" ]; then
+    git "$@"
+    git worktree lock "../sample project-topic"
+    exit 0
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("locked worktree"));
+    assert_eq!(
+        fs::read(admin.join("HEAD")).unwrap(),
+        b"ref: refs/heads/old\n"
+    );
+    assert!(admin.join("locked").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replacing_the_confirmed_directory_with_another_checkout_cancels_the_move() {
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ]; then
+    if [ -e "$HOME/listed" ]; then
+        mv "../sample project-topic" ../original
+        git worktree add -q -b old "../sample project-topic"
+        printf valuable > "../sample project-topic/keep"
+    else
+        touch "$HOME/listed"
+    fi
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("registration changed"));
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+}
+
+#[test]
+fn the_shared_git_directory_cannot_be_a_destination() {
+    let repo = Repo::new();
+    repo.git(&["init", "--separate-git-dir=../sample project-topic"]);
+    let output = repo.run(&["topic", "--offline", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("shared Git directory"),
+        "{output:?}"
+    );
+    assert_eq!(repo.git(&["status", "--porcelain"]), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn changing_main_during_branch_creation_does_not_change_the_planned_start() {
+    let repo = Repo::new();
+    repo.git(&["config", "branch.autoSetupMerge", "always"]);
+    let start = repo.git(&["rev-parse", "HEAD"]);
+    repo.intercept_git(
+        r#"if [ "$1" = branch ] && [ ! -e "$HOME/advanced" ]; then
+    git commit -q --allow-empty -m moved
+    touch "$HOME/advanced"
+fi"#,
+    );
+    repo.run(&["topic", "--no-copy", "--no-setup"], 0);
+    assert_ne!(repo.git(&["rev-parse", "main"]), start);
+    assert_eq!(repo.git(&["rev-parse", "topic"]), start);
+    assert_eq!(
+        repo.git(&["config", "branch.topic.merge"]),
+        "refs/heads/main"
+    );
+    assert_eq!(repo.git(&["config", "branch.topic.remote"]), ".");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn swapping_an_ordinary_directory_cancels_the_move() {
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    repo.intercept_git(
+        r#"if [ "$1" = ls-remote ] && [ ! -e ../original ]; then
+    mv "../sample project-topic" ../original
+    mkdir "../sample project-topic"
+    printf valuable > "../sample project-topic/keep"
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Destination changed"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_missing_planned_branch_stops_before_replacement() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "valuable").unwrap();
+    repo.intercept_git(r#"if [ "$1" = ls-remote ]; then git branch -D topic; fi"#);
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Local branch 'topic' changed"),
+        "{output:?}"
+    );
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_submodule_checkout_keeps_the_old_registration_in_place() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&[
+        "-C",
+        "../upstream.git",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/main",
+    ]);
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "submodule",
+        "add",
+        "../upstream.git",
+        "deps/child",
+    ]);
+    repo.git(&[
+        "-C",
+        "../sample project-topic/deps/child",
+        "worktree",
+        "add",
+        "--detach",
+        "../../../outside",
+    ]);
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("another checkout") && stderr.contains("outside"),
+        "{stderr}"
+    );
+    assert_eq!(repo.git(&["-C", "../outside", "status", "--porcelain"]), "");
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/old"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interrupt_during_retirement_reports_where_to_recover() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -d "$XDG_DATA_HOME/Trash/files" ]; then
+    kill -INT "$PPID"
+    exit 1
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 130);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.matches("SIGINT").count() == 1
+            && stderr.contains(&format!(
+                "Moved '{}/sample project-topic' to trash.",
+                repo.sandbox.path().canonicalize().unwrap().display()
+            ))
+            && stderr.contains("Check its Git registration")
+            && stderr.contains("to trash from ")
+            && stderr.contains(".worktree-add-")
+            && stderr.contains("Recover files in a separate directory"),
+        "{stderr}"
+    );
+    assert!(
+        repo.sandbox
+            .path()
+            .join("data/Trash/files/sample project-topic/tracked.txt")
+            .is_file()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_or_missing_tip_stops_before_replacement() {
+    for (change, expected) in [
+        (
+            "git update-ref -d refs/remotes/origin/topic",
+            "Fetched branch 'origin/topic' changed",
+        ),
+        (
+            "git update-ref refs/remotes/origin/topic HEAD",
+            "Fetched branch 'origin/topic' changed",
+        ),
+        (
+            "git update-ref refs/heads/topic HEAD",
+            "Local branch 'topic' changed",
+        ),
+    ] {
+        let repo = Repo::new();
+        if change.contains("refs/heads/topic") {
+            repo.git(&["branch", "topic"]);
+        }
+        repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+        repo.git(&["commit", "--allow-empty", "-m", "other tip"]);
+        let target = repo.sandbox.path().join("sample project-topic");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "valuable").unwrap();
+        repo.intercept_git(
+            r#"if [ "$1" = fetch ]; then
+    git "$@"
+    touch "$HOME/fetched"
+    exit 0
+fi
+if [ "$1" = worktree ] && [ "$2" = list ] && [ -f "$HOME/fetched" ]; then
+    CHANGE
+fi"#
+            .replace("CHANGE", change)
+            .as_str(),
+        );
+        let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_directory_in_place_of_the_reservation_stays_empty() {
+    let repo = Repo::new();
+    repo.intercept_git(
+        r#"if [ "$1" = branch ] && [ "${2:-}" = --no-track ]; then
+    mv "../sample project-topic" "../reserved"
+    mkdir "../sample project-topic"
+fi"#,
+    );
+    let output = repo.run(&["topic", "--no-setup", "--no-copy"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Destination was replaced"), "{stderr}");
+    let target = repo.sandbox.path().join("sample project-topic");
+    assert!(fs::read_dir(target).unwrap().next().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_the_branch_after_fast_forward_blocks_checkout() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "next"]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.hook("touch \"$HOME/checked-out\"");
+    repo.intercept_git(
+        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: fast-forward' ]; then
+    git "$@"
+    git update-ref refs/heads/topic HEAD^
+    exit 0
+fi"#,
+    );
+    let output = repo.run(&["topic", "--no-setup", "--no-copy"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("local branch changed before checkout"),
+        "{stderr}"
+    );
+    assert!(!repo.sandbox.path().join("checked-out").exists());
+    repo.assert_no_checkout("sample project-topic");
+    assert_eq!(
+        repo.git(&["rev-parse", "topic"]),
+        repo.git(&["rev-parse", "HEAD^"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_main_worktree_can_be_inside_the_destination_through_a_shared_git_directory_symlink() {
+    let repo = Repo::new();
+    repo.git(&["init", "--separate-git-dir=../metadata"]);
+    repo.git(&["worktree", "add", "-b", "other", "../linked"]);
+    let parent = repo.sandbox.path().join("main-topic");
+    fs::create_dir_all(parent.join("nested")).unwrap();
+    let main = parent.join("main");
+    let linked = repo.sandbox.path().join("linked");
+    std::os::unix::fs::symlink(
+        "../main-topic/nested",
+        repo.sandbox.path().join("metadata/link"),
+    )
+    .unwrap();
+    repo.git(&[
+        "config",
+        "--file",
+        "../metadata/config",
+        "core.worktree",
+        "link/../main",
+    ]);
+    fs::rename(&repo.checkout, &main).unwrap();
+    let output = repo
+        .cli()
+        .current_dir(linked)
+        .args(["topic", "--dry-run", "--yes", "--offline"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Refusing to replace the main worktree"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(main.join("tracked.txt")).unwrap(),
+        "committed\n"
+    );
+}
+
+#[test]
+fn separate_metadata_does_not_make_the_primary_checkout_replaceable() {
+    let repo = Repo::new();
+    repo.git(&["init", "--separate-git-dir=../metadata"]);
+    repo.git(&["worktree", "add", "-b", "other", "../linked"]);
+    let mut cli = repo.cli();
+    let main = repo.sandbox.path().join("linked-topic");
+    fs::rename(&repo.checkout, &main).unwrap();
+    let output = cli
+        .current_dir(repo.sandbox.path().join("linked"))
+        .args(["topic", "--dry-run", "--offline"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("main worktree"),
+        "{output:?}"
+    );
+    assert!(main.join(".git").is_file());
+}
+
+#[test]
+fn a_checkout_in_a_git_registration_protects_both_directories() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let admin = repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]);
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "nested",
+        &format!("{admin}/nested"),
+    ]);
+    let output = repo.run(&["topic", "--dry-run"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("registration contains a registered worktree"),
+        "{output:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_destination_branch_protects_the_same_registration() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ]; then
+    if [ -e "$HOME/listed" ]; then
+        git -C "../sample project-topic" checkout -q -b switched
+    else
+        touch "$HOME/listed"
+    fi
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("registration changed"),
+        "{output:?}"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/switched"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn on_topic_tip_verification(repo: &Repo, action: &str) {
+    executable(
+        repo,
+        "git",
+        &format!(
+            r#"
+PATH=${{PATH#*:}}
+if [ "$1" = ls-remote ]; then touch "$HOME/queried"; fi
+if [ "$*" = "show-ref --verify --hash -- refs/heads/topic" ] && [ -f "$HOME/queried" ]; then
+    {action}
+fi
+exec git "$@"
+"#
+        ),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_branch_checked_out_during_final_tip_verification_prevents_replacement() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "valuable").unwrap();
+    on_topic_tip_verification(
+        &repo,
+        r#"if [ ! -e ../later ]; then git worktree add -q ../later topic; fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("already checked out"),
+        "{output:?}"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../later", "symbolic-ref", "HEAD"]),
+        "refs/heads/topic"
+    );
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+}
+
+#[test]
+fn separate_metadata_named_dot_git_does_not_hide_the_main_checkout() {
+    let repo = Repo::new();
+    fs::create_dir(repo.sandbox.path().join("store")).unwrap();
+    repo.git(&["init", "--separate-git-dir=../store/.git"]);
+    repo.git(&["worktree", "add", "-b", "other", "../linked"]);
+    let mut cli = repo.cli();
+    let parent = repo.sandbox.path().join("store-topic");
+    fs::create_dir(&parent).unwrap();
+    let main = parent.join("main");
+    fs::rename(&repo.checkout, &main).unwrap();
+    let output = cli
+        .current_dir(repo.sandbox.path().join("linked"))
+        .args(["topic", "--dry-run", "--offline", "--yes"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("main worktree"),
+        "{output:?}"
+    );
+    assert!(main.join(".git").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn separate_metadata_still_allows_rollback_of_a_newly_reserved_directory() {
+    let repo = Repo::new();
+    repo.npm("touch \"$HOME/setup-started\"\nexit 41");
+    repo.git(&["init", "--separate-git-dir=../metadata"]);
+    repo.git(&["worktree", "add", "-b", "other", "../linked"]);
+    let output = repo
+        .cli()
+        .current_dir(repo.sandbox.path().join("linked"))
+        .args(["topic", "--offline", "--no-copy"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    assert!(
+        repo.sandbox.path().join("setup-started").exists(),
+        "{output:?}"
+    );
+    repo.assert_no_checkout("linked-topic");
+    assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_interrupt_stops_a_prepared_hook_before_the_branch_moves() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "next"]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    let hook = repo.checkout.join(".git/hooks/reference-transaction");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        r#"#!/bin/bash
+if [[ $1 = prepared && -n ${STOP_CLI:-} ]]; then
+    trap 'touch "$HOME/hook-stopped"; exit 1' TERM
+    exec 3<>"$HOME/hook-gate"
+    kill -INT "$STOP_CLI"
+    read -t 10 -r _ <&3
+    exit 1
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    expect_status(
+        &repo
+            .command("mkfifo")
+            .arg(repo.sandbox.path().join("hook-gate"))
+            .output()
+            .unwrap(),
+        0,
+    );
+    repo.intercept_git(
+        r#"if [ "$1" = update-ref ]; then
+    export STOP_CLI=$PPID
+fi"#,
+    );
+    let output = repo.run(&["topic", "--no-copy", "--no-setup"], 130);
+    assert!(
+        repo.sandbox.path().join("hook-stopped").exists(),
+        "{output:?}"
+    );
+    assert!(!repo.checkout.join(".git/refs/heads/topic.lock").exists());
+    assert_eq!(
+        repo.git(&["rev-parse", "topic"]),
+        repo.git(&["rev-parse", "HEAD^"])
+    );
+    repo.assert_no_checkout("sample project-topic");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_config_restore_names_the_fields_without_disclosing_their_values() {
+    let repo = Repo::new();
+    repo.npm(
+        r#"touch "../sample project/.git/config.lock"
+exit 23"#,
+    );
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["config", "branch.topic.remote", "prior-private-value"]);
+    let output = repo.run(&["topic", "--no-copy"], 1);
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("Cannot lock")
+            && message.contains("branch.topic.remote")
+            && message.contains("branch.topic.merge")
+            && !message.contains("prior-private-value"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_never_removes_the_checkout_that_reused_the_public_path() {
+    let repo = Repo::new();
+    repo.npm("exit 23");
+    repo.git(&["branch", "keep"]);
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = remove ]; then
+    dir="../sample project-topic"
+    if [ -d "$dir" ]; then git worktree move "$dir" ../moved; fi
+    git worktree add -q "$dir" keep
+    printf valuable > "$dir/local"
+fi"#,
+    );
+    repo.run(&["topic", "--no-copy"], 1);
+    assert_eq!(
+        fs::read(repo.sandbox.path().join("sample project-topic/local")).unwrap(),
+        b"valuable"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/keep"
+    );
+}
+
+#[test]
+fn a_stale_gitfile_without_a_registration_can_be_replaced() {
+    let repo = Repo::new();
+    let dir = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join(".git"), "gitdir: ../missing-registration\n").unwrap();
+    repo.run(&["topic", "--yes", "--dry-run", "--no-setup"], 0);
+    assert!(dir.join(".git").exists());
+    #[cfg(target_os = "linux")]
+    {
+        repo.run(&["topic", "--yes", "--no-setup", "--no-copy"], 0);
+        assert_eq!(
+            repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+            "refs/heads/topic"
+        );
+        assert_eq!(
+            fs::read(
+                repo.sandbox
+                    .path()
+                    .join("data/Trash/files/sample project-topic/.git")
+            )
+            .unwrap(),
+            b"gitdir: ../missing-registration\n"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_reservation_abort_after_trash_still_saves_the_registration() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let admin = PathBuf::from(repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]));
+    let index = fs::read(admin.join("index")).unwrap();
+    executable(
+        &repo,
+        "git",
+        r#"PATH=${PATH#*:}
+if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: reserve' ]; then
+    git "$@"
+    exit 1
+fi
+exec git "$@""#,
+    );
+    let output = repo.run(&["topic", "--offline", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("git update-ref failed")
+            && String::from_utf8_lossy(&output.stderr)
+                .contains("to trash. Check its Git registration"),
+        "{output:?}"
+    );
+    let trash = repo.sandbox.path().join("data/Trash/files");
+    assert!(trash.join("sample project-topic/.git").is_file());
+    assert_eq!(
+        fs::read(trash.join("sample project-topic/tracked.txt")).unwrap(),
+        b"committed\n"
+    );
+    assert_eq!(
+        fs::read(trash.join(admin.file_name().unwrap()).join("index")).unwrap(),
+        index
+    );
+    assert!(!admin.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_prepared_replacement_holds_the_fetched_start_until_the_move() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    let dest = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&dest).unwrap();
+    repo.intercept_git(r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: reserve' ]; then
+    touch "$HOME/reserving"
+fi
+if [ "$1" = worktree ] && [ "$2" = list ] && [ -f "$HOME/reserving" ] && [ ! -f "$HOME/outcome" ]; then
+    if git update-ref -d refs/remotes/origin/topic; then
+        echo changed > "$HOME/outcome"
+    else
+        echo blocked > "$HOME/outcome"
+    fi
+fi"#,
+    );
+    repo.run(&["topic", "--yes", "--no-copy", "--no-setup"], 0);
+    assert_eq!(
+        fs::read(repo.sandbox.path().join("outcome")).unwrap(),
+        b"blocked\n"
+    );
+    assert_eq!(
+        repo.git(&["rev-parse", "topic"]),
+        repo.git(&["rev-parse", "origin/topic"])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn termination_while_holding_checkout_locks_releases_them() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["worktree", "add", "-b", "other", "../other"]);
+    repo.git(&["commit", "--allow-empty", "-m", "next"]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.intercept_git(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/worktrees/other/index.lock ]; then
+    kill -TERM "$PPID"
+fi"#,
+    );
+    let output = repo.run(&["topic", "--no-copy", "--no-setup"], 143);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("SIGTERM"),
+        "{output:?}"
+    );
+    for admin in [".git", ".git/worktrees/other"] {
+        for name in ["index.lock", "HEAD.lock"] {
+            assert!(
+                !repo.checkout.join(admin).join(name).exists(),
+                "{admin}/{name}"
+            );
+        }
+    }
+    assert_eq!(
+        repo.git(&["rev-parse", "topic"]),
+        repo.git(&["rev-parse", "HEAD^"])
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_can_pin_a_destination_without_reading_its_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::write(&target, "keep").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = repo.run(&["topic", "--dry-run", "--yes"], 0);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Would move"),
+        "{output:?}"
+    );
+    assert_eq!(
+        fs::metadata(target).unwrap().permissions().mode() & 0o777,
+        0
+    );
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+#[test]
+fn an_unreadable_destination_names_the_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let repo = Repo::new();
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::write(&target, "keep").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&target).is_ok() {
+        return;
+    }
+    let output = repo.run(&["topic", "--dry-run", "--yes"], 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Cannot open destination") && error.contains("sample project-topic"),
+        "{error}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_child_checkout_blocks_replacement_before_staging() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["branch", "child"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    on_topic_tip_verification(
+        &repo,
+        r#"
+if [ -f .git/index.lock ] && [ ! -e "../sample project-topic/child" ]; then
+    git worktree add --no-checkout "../sample project-topic/child" child
+fi
+"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Checkout registrations changed during the transaction")
+            && !error.contains("Restored"),
+        "{error}"
+    );
+    assert_eq!(
+        repo.git(&[
+            "-C",
+            "../sample project-topic/child",
+            "symbolic-ref",
+            "HEAD"
+        ]),
+        "refs/heads/child"
+    );
+    assert!(!repo.sandbox.path().join("data/Trash/files").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_new_checkout_of_the_requested_branch_blocks_trash_after_staging() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "local").unwrap();
+    repo.intercept_git(r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/index.lock ] && [ ! -e "../sample project-topic" ] && [ ! -e "../other" ]; then
+    git worktree add --no-checkout "../other" topic || exit 1
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("already checked out") && error.contains("Restored"),
+        "{error}"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../other", "symbolic-ref", "HEAD"]),
+        "refs/heads/topic"
+    );
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"local");
+    assert!(!repo.sandbox.path().join("data/Trash/files").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lock_created_after_the_staged_listing_restores_the_original_checkout() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let admin = PathBuf::from(repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "rev-parse",
+        "--absolute-git-dir",
+    ]));
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::write(target.join("keep"), "local").unwrap();
+    repo.intercept_git(r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/index.lock ] && [ ! -e "../sample project-topic" ]; then
+    git "$@" || exit 1
+    git worktree lock "../sample project-topic"
+    exit $?
+fi"#,
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("locked worktree") && error.contains("Restored"),
+        "{error}"
+    );
+    assert!(admin.join("locked").exists());
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"local");
+    assert!(!repo.sandbox.path().join("data/Trash/files").exists());
+}
+
+#[test]
+fn preview_keeps_missing_promisor_objects_out_of_a_partial_clone() {
+    let mut repo = Repo::new();
+    repo.git(&[
+        "-C",
+        "../upstream.git",
+        "config",
+        "uploadpack.allowFilter",
+        "true",
+    ]);
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&[
+        "clone",
+        "--no-local",
+        "--filter=blob:none",
+        "-b",
+        "main",
+        "../upstream.git",
+        "../partial",
+    ]);
+    repo.git(&["commit", "--allow-empty", "-m", "new main"]);
+    repo.git(&["push", "origin", "main"]);
+    let next = repo.git(&["rev-parse", "HEAD"]);
+    repo.checkout = repo.sandbox.path().join("partial");
+    assert_eq!(
+        repo.git(&["config", "--get", "remote.origin.promisor"]),
+        "true"
+    );
+    let verify_missing = || {
+        let objects = repo.git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ]);
+        assert!(!objects.lines().any(|id| id == next));
+    };
+    verify_missing();
+    let result = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostic = String::from_utf8_lossy(&result.stderr);
+    if repo
+        .command("git")
+        .args(["--no-lazy-fetch", "--version"])
+        .output()
+        .unwrap()
+        .status
+        .success()
+    {
+        assert!(
+            diagnostic.contains("Cannot compare 'main' with origin/main without fetching"),
+            "{diagnostic}"
+        );
+    } else {
+        assert!(
+            diagnostic.contains("Cannot preview a partial clone"),
+            "{diagnostic}"
+        );
+    }
+    verify_missing();
+}
+
+#[test]
+fn a_linked_checkout_moved_inside_its_registered_location_blocks_replacement() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let parent = repo.sandbox.path().join("sample project-topic");
+    let temp = repo.sandbox.path().join("other");
+    fs::rename(&parent, &temp).unwrap();
+    fs::create_dir(&parent).unwrap();
+    fs::rename(temp, parent.join("child")).unwrap();
+    let result = repo.run(&["topic", "--dry-run"], 1);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Cannot locate the worktree")
+            && error.contains("child")
+            && error.contains(".git"),
+        "{error}"
+    );
+    assert_eq!(
+        repo.git(&[
+            "-C",
+            "../sample project-topic/child",
+            "symbolic-ref",
+            "HEAD"
+        ]),
+        "refs/heads/old"
+    );
+}
+
+#[test]
+fn a_submodule_checkout_moved_out_of_the_destination_blocks_replacement() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "main"]);
+    repo.git(&[
+        "-C",
+        "../upstream.git",
+        "symbolic-ref",
+        "HEAD",
+        "refs/heads/main",
+    ]);
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    repo.git(&[
+        "-C",
+        "../sample project-topic",
+        "submodule",
+        "add",
+        "../upstream.git",
+        "child",
+    ]);
+    repo.git(&[
+        "-C",
+        "../sample project-topic/child",
+        "worktree",
+        "add",
+        "--detach",
+        "../nested",
+    ]);
+    repo.run(&["topic", "--yes", "--dry-run", "--no-setup"], 0);
+    let source = repo.sandbox.path().join("sample project-topic/nested");
+    let external = repo.sandbox.path().join("outside");
+    fs::rename(source, &external).unwrap();
+    let result = repo.run(&["topic", "--yes", "--dry-run"], 1);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        error.contains("Cannot verify submodule checkout")
+            && error.contains("nested")
+            && error.contains("Repair"),
+        "{error}"
+    );
+    assert_eq!(repo.git(&["-C", "../outside", "status", "--porcelain"]), "");
+}
+
+#[test]
+fn replacing_an_empty_directory_cannot_redirect_a_moved_worktrees_index() {
+    let repo = Repo::new();
+    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::write(target.join("tracked.txt"), "saved in old index").unwrap();
+    repo.git(&["-C", "../sample project-topic", "add", "tracked.txt"]);
+    fs::rename(&target, repo.sandbox.path().join("moved")).unwrap();
+    fs::create_dir(&target).unwrap();
+    let result = repo.run(&["topic", "--dry-run", "--yes", "--no-setup"], 1);
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("repair its registration"), "{error}");
+    assert_eq!(
+        repo.git(&["-C", "../moved", "symbolic-ref", "HEAD"]),
+        "refs/heads/old"
+    );
+    assert_eq!(
+        repo.git(&["-C", "../moved", "show", ":tracked.txt"]),
+        "saved in old index"
+    );
+    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_explicitly_disabled_promisor_allows_preview_on_older_git() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    repo.git(&["config", "remote.origin.promisor", "off"]);
+    repo.intercept_git("if [ \"$1\" = --no-lazy-fetch ]; then exit 129; fi");
+    repo.run(&["topic", "--offline", "--dry-run"], 0);
+    repo.git(&["config", "--add", "remote.origin.promisor", "yes"]);
+    repo.git(&["config", "--add", "remote.origin.promisor", "false"]);
+    let output = repo.run(&["topic", "--offline", "--dry-run"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Cannot preview a partial clone"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn preview_can_copy_a_file_in_place_of_a_sparse_directory() {
+    let repo = Repo::new();
+    let sparse = repo.checkout.join("excluded");
+    fs::create_dir(&sparse).unwrap();
+    fs::write(sparse.join(".gitignore"), "sample\n").unwrap();
+    repo.git(&["add", "excluded/.gitignore"]);
+    repo.git(&["commit", "-m", "ignore"]);
+    repo.git(&["update-index", "--skip-worktree", "excluded/.gitignore"]);
+    fs::remove_file(sparse.join(".gitignore")).unwrap();
+    fs::remove_dir(&sparse).unwrap();
+    fs::write(&sparse, "local").unwrap();
+    repo.git(&["branch", "topic"]);
+    let output = repo.run(&["topic", "--offline", "--dry-run"], 0);
+    let plan = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        plan.contains("Would copy excluded unless its path conflicts"),
+        "{plan}"
+    );
+    repo.assert_no_checkout("sample project-topic");
+    assert_eq!(fs::read(&sparse).unwrap(), b"local");
+}
+
+#[test]
+fn preview_does_not_download_an_absent_skip_worktree_ignore_blob() {
+    let mut repo = Repo::new();
+    fs::write(repo.checkout.join(".gitignore"), "sample\n").unwrap();
+    repo.git(&["add", ".gitignore"]);
+    repo.git(&["commit", "-m", "ignore"]);
+    repo.git(&["config", "uploadpack.allowFilter", "true"]);
+    repo.git(&[
+        "clone",
+        "--no-checkout",
+        "--no-local",
+        "--filter=blob:none",
+        ".",
+        "../partial",
+    ]);
+    repo.checkout = repo.sandbox.path().join("partial");
+    repo.git(&["read-tree", "HEAD"]);
+    repo.git(&["update-index", "--skip-worktree", ".gitignore"]);
+    repo.git(&["branch", "topic"]);
+    fs::write(repo.checkout.join("sample"), "local").unwrap();
+    let inventory = || {
+        repo.git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ])
+    };
+    let before = inventory();
+    let blob = repo.git(&["rev-parse", "HEAD:.gitignore"]);
+    assert!(!before.lines().any(|id| id == blob));
+    for literal in [false, true] {
+        let mut command = repo.cli();
+        if literal {
+            command.env("GIT_LITERAL_PATHSPECS", "1");
+        }
+        let output = command
+            .args(["topic", "--offline", "--dry-run"])
+            .output()
+            .unwrap();
+        expect_status(&output, 1);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("Cannot preview a partial clone")
+                || error.contains("Cannot preview local files without the indexed .gitignore"),
+            "{error}"
+        );
+        assert_eq!(inventory(), before);
+    }
 }

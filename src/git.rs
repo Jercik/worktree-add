@@ -1,5 +1,11 @@
+mod availability;
 mod config;
 mod discovery;
+mod guarded_refs;
+mod identity;
+mod lock;
+mod registration;
+mod replacement;
 mod source;
 mod transaction;
 
@@ -7,55 +13,114 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::Logger;
 use discovery::Worktrees;
+use registration::Registration;
 use source::Source;
 
-pub struct WorktreePlan {
-    pub root: PathBuf,
-    pub destination: PathBuf,
-    pub branch: String,
+pub struct WorktreePlan<'log> {
+    log: &'log Logger,
+    root: PathBuf,
+    destination: PathBuf,
+    branch: String,
     source: Source,
+    tracking: config::PendingTracking,
+    existing: Option<replacement::ExistingDestination>,
 }
 
-impl WorktreePlan {
+impl<'log> WorktreePlan<'log> {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn destination(&self) -> &Path {
+        &self.destination
+    }
+    pub fn logger(&self) -> &Logger {
+        self.log
+    }
+
     pub fn prepare(
         cwd: &Path,
         raw_branch: &str,
         offline: bool,
         allow_stale: bool,
-        log: &Logger,
+        log: &'log Logger,
     ) -> Result<Self> {
-        let branch = normalize(raw_branch);
-        ensure!(
-            !branch.is_empty(),
-            "Branch name is empty.\nExamples: `feature/foo`, `origin/feature/foo`, `refs/heads/feature/foo`.\nNote: `origin/` without a branch name is not valid."
-        );
-        let root = path_output(cwd, &["rev-parse", "--show-toplevel"])?;
-        let checked = run(&root, &["check-ref-format", "--branch", branch])?;
-        ensure!(checked == branch, "Invalid branch name: {branch}");
-        let worktrees = Worktrees::read(&root)?;
-        worktrees.ensure_available(branch)?;
-        let destination = worktrees.destination(&root, branch)?;
+        let (root, branch) = checked_branch(cwd, raw_branch)?;
+        if log.dry_run && has_promisor(&root)? {
+            run(&root, &["--no-lazy-fetch","--version"]).context("Cannot preview a partial clone without Git support for --no-lazy-fetch. Update Git and retry.")?;
+        }
+        // Pin the destination before a remote lookup can give another process time to replace it.
+        let (destination, existing) = replacement::inspect_destination(&root, branch)?;
         let source = Source::resolve(&root, branch, offline, allow_stale, log)?;
-        config::TrackingPlan::predict(&root, branch, &source)?;
-        Ok(Self {
+        let plan = Self {
+            tracking: config::PendingTracking::capture(&root, branch, &source)?,
+            log,
             root,
             branch: branch.into(),
             destination,
+            existing,
             source,
-        })
+        };
+        plan.check_ref_storage()?;
+        Ok(plan)
     }
 }
 
-pub fn registered_worktree(root: &Path, path: &Path) -> Result<bool> {
-    Ok(Worktrees::read(root)?.contains(path))
+fn has_promisor(root: &Path) -> Result<bool> {
+    if optional(
+        root,
+        &[
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.partialclonefilter)$",
+        ],
+    )?
+    .is_some()
+    {
+        return Ok(true);
+    }
+    let Some(entries) = optional(
+        root,
+        &[
+            "config",
+            "--null",
+            "--bool",
+            "--get-regexp",
+            r"^remote\..*\.promisor$",
+        ],
+    )?
+    else {
+        return Ok(false);
+    };
+    // Git keeps a promisor added by an earlier true entry even if a later entry says false.
+    for entry in entries.split_terminator('\0') {
+        match entry.rsplit_once('\n') {
+            Some((_, "true")) => return Ok(true),
+            Some((_, "false")) => {}
+            _ => bail!("Cannot determine whether a Git remote supplies missing objects."),
+        }
+    }
+    Ok(false)
+}
+
+fn checked_branch<'a>(cwd: &Path, raw_branch: &'a str) -> Result<(PathBuf, &'a str)> {
+    let branch = normalize(raw_branch);
+    ensure!(
+        !branch.is_empty(),
+        "Branch name is empty.\nExamples: `feature/foo`, `origin/feature/foo`, `refs/heads/feature/foo`.\nNote: `origin/` without a branch name is not valid."
+    );
+    let root = path_output(cwd, &["rev-parse", "--show-toplevel"])?;
+    let checked = run(&root, &["check-ref-format", "--branch", branch])?;
+    ensure!(checked == branch, "Invalid branch name: {branch}");
+    Ok((root, branch))
 }
 
 fn normalize(input: &str) -> &str {
-    let name = input.trim();
+    let name = input.trim_ascii();
     [
         "refs/heads/",
         "refs/remotes/origin/",
@@ -73,6 +138,12 @@ pub fn command(cwd: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null());
     cmd
+}
+
+pub(crate) fn probe(cwd: &Path) -> Command {
+    let mut git = command(cwd);
+    git.env("GIT_NO_LAZY_FETCH", "1");
+    git
 }
 
 fn check_output(output: Output, operation: &str) -> Result<Vec<u8>> {
@@ -114,7 +185,7 @@ fn operation(command: &Command) -> String {
     name.into_owned()
 }
 
-fn checked_command(command: &Command, output: std::io::Result<Output>) -> Result<Vec<u8>> {
+fn checked_command(command: &Command, output: Result<Output>) -> Result<Vec<u8>> {
     check_output(output.context("Could not run git")?, &operation(command))
 }
 
@@ -123,37 +194,46 @@ pub(crate) fn interruptible_output(command: &mut Command) -> Result<Vec<u8>> {
     checked_command(command, result)
 }
 
-pub(crate) fn output_without_cancellation(command: &mut Command) -> Result<Vec<u8>> {
-    let result = command.output();
+pub(crate) fn protected_git_output(command: &mut Command) -> Result<Vec<u8>> {
+    let result = crate::process::protected_output(command);
     checked_command(command, result)
 }
 
 fn raw<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Output> {
-    command(cwd)
-        .args(args)
-        .output()
-        .context("Could not run git")
+    crate::process::protected_output(probe(cwd).args(args)).context("Could not run git")
 }
 
 fn run(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = output_without_cancellation(command(cwd).args(args))?;
+    let output = protected_git_output(probe(cwd).args(args))?;
     Ok(String::from_utf8(output)?
         .trim_end_matches(['\r', '\n'])
         .to_owned())
 }
 
 fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
-    let mut git = command(cwd);
+    let mut git = probe(cwd);
     git.args(args);
-    let output = git.output().context("Could not run git")?;
+    let output = crate::process::protected_output(&mut git).context("Could not run git")?;
     if output.status.code() == Some(1) {
         return Ok(None);
     }
     Ok(Some(
         String::from_utf8(check_output(output, &operation(&git))?)?
-            .trim_end()
+            .trim_end_matches(['\r', '\n'])
             .to_owned(),
     ))
+}
+
+fn ref_commit(cwd: &Path, name: &str) -> Result<Option<String>> {
+    if optional(cwd, &["show-ref", "--verify", "--quiet", "--", name])?.is_none() {
+        return Ok(None);
+    }
+    let tip = run(cwd, &["show-ref", "--verify", "--hash", "--", name])?;
+    ensure!(
+        run(cwd, &["cat-file", "-t", &tip])? == "commit",
+        "Reference '{name}' does not point to a commit"
+    );
+    Ok(Some(tip))
 }
 
 fn commit(cwd: &Path, rev: &str) -> Result<Option<String>> {
@@ -181,11 +261,15 @@ fn os_string(bytes: &[u8]) -> Result<OsString> {
 }
 
 pub(crate) fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
-    let output = output_without_cancellation(command(cwd).args(args))?;
-    let path = output.strip_suffix(b"\n").unwrap_or(&output);
+    let output = protected_git_output(probe(cwd).args(args))?;
+    Ok(git_line(&output)?.into())
+}
+
+fn git_line(bytes: &[u8]) -> Result<OsString> {
+    let path = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     #[cfg(windows)]
     let path = path.strip_suffix(b"\r").unwrap_or(path);
-    Ok(PathBuf::from(os_string(path)?))
+    os_string(path)
 }
 
 fn network(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -202,50 +286,81 @@ fn local_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
-struct SymbolicHead(String);
+#[derive(PartialEq, Eq)]
+struct SymbolicHead(OsString);
 
 impl SymbolicHead {
     fn read(root: &Path) -> Result<Option<Self>> {
-        Ok(optional(root, &["symbolic-ref", "--quiet", "HEAD"])?.map(Self))
+        Self::query(&mut command(root))
+    }
+
+    fn at_registration(path: &Path) -> Result<Option<Self>> {
+        Self::query(command(path).arg("--git-dir=."))
+    }
+
+    fn query(git: &mut Command) -> Result<Option<Self>> {
+        let output =
+            crate::process::protected_output(git.args(["symbolic-ref", "--quiet", "HEAD"]))
+                .context("Could not run git")?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        let bytes = check_output(output, "symbolic-ref")?;
+        Self::parse(&bytes).map(Some)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let name = git_line(bytes)?;
+        ensure!(
+            bytes.ends_with(b"\n")
+                && !name.is_empty()
+                && !name.as_encoded_bytes().iter().any(u8::is_ascii_control),
+            "Expected one complete symbolic HEAD name"
+        );
+        Ok(Self(name))
     }
 
     fn local_branch(&self) -> Result<&str> {
         self.0
+            .to_str()
+            .context("The current branch name is not UTF-8")?
             .strip_prefix("refs/heads/")
             .context("HEAD does not point to a local branch")
     }
 }
 
+fn advertised_refs(bytes: &[u8]) -> impl Iterator<Item = Result<(&str, &[u8])>> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let record = record.strip_suffix(b"\r").unwrap_or(record);
+            let mut fields = record.splitn(2, |&byte| byte == b'\t');
+            let oid = fields.next().unwrap_or_default();
+            let name = fields
+                .next()
+                .filter(|name| !name.is_empty())
+                .context("Invalid git ls-remote response")?;
+            ensure!(
+                !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit),
+                "Invalid git ls-remote object ID for {}",
+                String::from_utf8_lossy(name)
+            );
+            Ok((std::str::from_utf8(oid)?, name))
+        })
+}
+
 fn origin_head(root: &Path, branch: &str) -> Result<Option<String>> {
     let reference = local_ref(branch);
     let bytes = network(root, &["ls-remote", "--heads", "origin", &reference])?;
-    for record in bytes
-        .split(|&b| b == b'\n')
-        .filter(|record| !record.is_empty())
-    {
-        let record = record.strip_suffix(b"\r").unwrap_or(record);
-        let mut fields = record.splitn(2, |&b| b == b'\t');
-        let oid = fields.next().unwrap_or_default();
-        let name = fields
-            .next()
-            .ok_or_else(|| anyhow!("Invalid git ls-remote response for {reference}"))?;
+    for record in advertised_refs(&bytes) {
+        let (oid, name) = record?;
         // ls-remote patterns match refname suffixes, even if they start with refs/heads/.
         if name == reference.as_bytes() {
-            ensure!(
-                !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit),
-                "Invalid git ls-remote object ID for {reference}"
-            );
-            return Ok(Some(std::str::from_utf8(oid)?.to_owned()));
+            return Ok(Some(oid.to_owned()));
         }
     }
     Ok(None)
-}
-
-fn fetch(root: &Path, branch: &str, log: &Logger) -> Result<()> {
-    log.step(format!("Fetching origin/{branch} …"));
-    let refspec = format!("+{}:{}", local_ref(branch), origin_ref(branch));
-    network(root, &["fetch", "origin", "--", &refspec])?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -253,14 +368,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn symbolic_heads_require_one_complete_nonempty_name() {
+        for bytes in [
+            b"\n".as_slice(),
+            b"refs/heads/topic",
+            b"refs/heads/topic\nextra\n",
+            b"refs/heads/to\0pic\n",
+        ] {
+            assert!(SymbolicHead::parse(bytes).is_err(), "{bytes:?}");
+        }
+        assert_eq!(
+            SymbolicHead::parse(b"refs/heads/topic\n").unwrap().0,
+            "refs/heads/topic"
+        );
+    }
+
+    #[test]
     fn cancellation_policy_does_not_change_the_git_failure_message() {
         let cwd = tempfile::tempdir().unwrap();
         let mut git = command(cwd.path());
         git.args(["-c", "core.hooksPath=unused", "update-index", "--refresh"]);
         let interruptible = interruptible_output(&mut git).unwrap_err().to_string();
-        let uninterrupted = output_without_cancellation(&mut git)
-            .unwrap_err()
-            .to_string();
+        let uninterrupted = protected_git_output(&mut git).unwrap_err().to_string();
         assert_eq!(interruptible, uninterrupted);
         assert!(uninterrupted.starts_with("git update-index failed ("));
     }

@@ -1,21 +1,18 @@
-use std::ffi::OsStr;
-use std::fs;
-use std::io::ErrorKind;
+use super::replacement::OwnedDirectory;
+use anyhow::{Context, Result, ensure};
+use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
-use same_file::Handle;
-
-use super::config::{PendingTracking, TrackingChange};
+use super::config::TrackingChange;
 use super::{
-    Source, WorktreePlan, Worktrees, command, commit, interruptible_output, local_ref, origin_ref,
-    output_without_cancellation, run,
+    Registration, Source, WorktreePlan, Worktrees, command, interruptible_output, local_ref,
+    protected_git_output, ref_commit,
 };
 #[cfg(target_os = "macos")]
 use crate::files::tracked;
 use crate::{Logger, check_interrupted};
 
 struct CreatedBranch<'a> {
-    start: String,
+    start: &'a str,
     tracking: Option<TrackingChange<'a>>,
 }
 
@@ -25,8 +22,30 @@ enum Checkout {
     Unborn,
 }
 
-impl WorktreePlan {
-    pub fn create(&self, log: &Logger, after_checkout: impl FnOnce() -> Result<()>) -> Result<()> {
+use crate::Step;
+
+fn run_steps<'s>(
+    steps: impl Iterator<Item = Step<'s>>,
+    verify: impl Fn() -> Result<()>,
+) -> Result<()> {
+    for step in steps {
+        check_interrupted()?;
+        step()?;
+        verify()?;
+    }
+    check_interrupted()
+}
+
+struct CheckoutTransaction<'a> {
+    plan: &'a WorktreePlan<'a>,
+    directory: OwnedDirectory<'a>,
+    created_branch: Option<CreatedBranch<'a>>,
+    registration: Option<Registration>,
+}
+
+impl WorktreePlan<'_> {
+    pub fn create<'s>(&self, steps: impl Iterator<Item = Step<'s>>) -> Result<()> {
+        let log = self.log;
         let branch = &self.branch;
         let root = &self.root;
         let dest = &self.destination;
@@ -34,72 +53,97 @@ impl WorktreePlan {
         if log.dry_run {
             let source = match self.source {
                 Source::Local { .. } => format!("local branch {branch}"),
-                Source::Origin => format!("new branch {branch} tracking origin/{branch}"),
-                Source::Head => format!("new branch {branch} from HEAD"),
+                Source::Origin { .. } => {
+                    format!("new branch {branch} tracking origin/{branch}")
+                }
+                Source::Head(ref head) if head.start.is_none() => {
+                    format!("new orphan branch {branch} with no commits")
+                }
+                Source::Head(_) => format!("new branch {branch} from HEAD"),
             };
             log.preview(format!("Checkout: {source}. Destination: {dest:?}"))?;
-            return after_checkout();
+            return run_steps(steps, || Ok(()));
         }
-        let worktrees = Worktrees::read(root)?;
-        worktrees.ensure_available(branch)?;
+        let worktrees = Worktrees::available(root, branch)?;
         ensure!(
             !worktrees.contains(dest),
             "Destination '{}' is already registered as a Git worktree",
             dest.display()
         );
-        fs::create_dir(dest)
-            .with_context(|| format!("Cannot reserve worktree directory '{}'", dest.display()))?;
-
-        let reserved = Handle::from_path(dest)
-            .with_context(|| format!("Cannot identify reserved directory '{}'", dest.display()))?;
-        let mut created_branch = None;
-        let mut checkout_attempted = false;
-        let result = (|| {
-            let checkout = self.prepare_branch(&mut created_branch, log)?;
-            check_interrupted()?;
-            checkout_attempted = true;
-            self.add_worktree(checkout, log)?;
-            check_interrupted()?;
-            after_checkout()?;
-            check_interrupted()
-        })();
+        let mut transaction = CheckoutTransaction {
+            plan: self,
+            directory: OwnedDirectory::create(dest)?,
+            created_branch: None,
+            registration: None,
+        };
+        let result = transaction.run(log, steps);
         if result.is_err() {
-            log.warn(format!(
-                "Cleaning up worktree at {dest:?} {}.",
-                if crate::interrupted() {
-                    "after interruption"
-                } else {
-                    "due to failure"
-                }
-            ));
-            if let Err(error) = self.remove_reserved(&reserved, checkout_attempted) {
-                log.warn(format!(
-                    "Failed to clean up worktree at {dest:?}: {error:#}"
-                ));
-            }
-            if let Some(created) = created_branch
-                && let Err(error) = self.delete_created_branch(&created, log)
-            {
-                log.warn(format!("Failed to clean up branch '{branch}': {error:#}"));
-            }
+            transaction.roll_back(log);
         }
         result
     }
+}
 
-    fn add_worktree(&self, checkout: Checkout, log: &Logger) -> Result<()> {
-        let root = &self.root;
-        let dest = &self.destination;
-        let branch = self.branch.as_str();
+impl CheckoutTransaction<'_> {
+    fn run<'s>(&mut self, log: &Logger, steps: impl Iterator<Item = Step<'s>>) -> Result<()> {
+        let checkout = self.prepare_branch(log)?;
+        check_interrupted()?;
+        self.directory.verify_empty()?;
+        self.add_worktree(log, checkout)?;
+        let verify = || {
+            self.verify_checkout(&self.plan.destination)?;
+            if let Some(tracking) = self
+                .created_branch
+                .as_ref()
+                .and_then(|branch| branch.tracking.as_ref())
+            {
+                tracking.verify()?;
+            }
+            Ok(())
+        };
+        verify()?;
+        run_steps(steps, verify)
+    }
+
+    fn roll_back(mut self, log: &Logger) {
+        let dest = &self.plan.destination;
+        let branch = &self.plan.branch;
+        log.warn(format!(
+            "Cleaning up worktree at {dest:?} {}.",
+            if crate::interrupted() {
+                "after interruption"
+            } else {
+                "due to failure"
+            }
+        ));
+        let plan = self.plan;
+        let branch_created = self.created_branch.take();
+        if let Err(error) = self.remove_reserved() {
+            log.warn(format!(
+                "Failed to clean up worktree for destination {dest:?}: {error:#}. Inspect the reported paths and `git worktree list`. Another checkout may now occupy the destination. Remove only a checkout you can identify as this run’s, after saving work in it and its submodules."
+            ));
+        }
+        if let Some(created) = branch_created
+            && let Err(error) = created.delete_if_unchanged(plan, log)
+        {
+            log.warn(format!("Failed to clean up branch '{branch}': {error:#}"));
+        }
+    }
+
+    fn add_worktree(&mut self, log: &Logger, checkout: Checkout) -> Result<()> {
+        let root = &self.plan.root;
+        let dest = &self.plan.destination;
+        let branch = self.plan.branch.as_str();
         let mut add = command(root);
         add.args(["worktree", "add"]);
         #[cfg(target_os = "macos")]
-        let seed = checkout == Checkout::Existing && tracked::can_seed_checkout(root);
-        #[cfg(target_os = "macos")]
-        if seed {
-            add.arg("--no-checkout");
-        }
+        let seeding = if checkout == Checkout::Existing {
+            tracked::prepare(&mut add, root)
+        } else {
+            None
+        };
         if checkout == Checkout::Unborn {
-            add.args(["-b", branch]);
+            add.args(["--orphan", "-b", branch]);
         }
         add.arg("--").arg(dest);
         if checkout == Checkout::Existing {
@@ -108,142 +152,163 @@ impl WorktreePlan {
         log.step(format!("git {}", super::arguments(&add)));
         interruptible_output(&mut add)?;
 
+        let (_, new_registration) = self.checkout_registration(dest)?;
+        self.registration = Some(new_registration);
+        check_interrupted()?;
         #[cfg(target_os = "macos")]
-        if seed {
-            crate::check_interrupted()?;
-            let count = tracked::seed(root, dest, log)?;
-            crate::check_interrupted()?;
-            // --merge leaves a shared file alone if it was edited after publication.
-            let mode = if count == 0 { "--hard" } else { "--merge" };
-            interruptible_output(command(dest).args([
-                "reset",
-                mode,
-                "--no-recurse-submodules",
-                "HEAD",
-            ]))?;
-            log.detail(format!("Tracked files sharing disk space: {count}."));
+        if let Some(seeding) = seeding {
+            seeding.populate(dest, log, || self.verify_checkout(dest).map(drop))?;
         }
         Ok(())
     }
 
-    fn prepare_branch<'a>(
-        &'a self,
-        created: &mut Option<CreatedBranch<'a>>,
-        log: &Logger,
-    ) -> Result<Checkout> {
-        let root = &self.root;
-        let branch = &self.branch;
+    fn prepare_branch(&mut self, log: &Logger) -> Result<Checkout> {
+        let plan = self.plan;
+        let root = &plan.root;
+        let branch = &plan.branch;
         let reference = local_ref(branch);
-        let upstream = match &self.source {
-            Source::Local { fast_forward } => {
-                if let Some((from, to)) = fast_forward {
+        plan.source.verify_start(root, branch)?;
+        let start = match &plan.source {
+            Source::Local {
+                tip: from,
+                fast_forward,
+            } => {
+                if let Some(to) = fast_forward {
                     log.detail(format!("Fast-forwarding '{branch}' from {from} to {to}."));
                     log.step(format!(
                         "Fast-forwarding local '{branch}' to origin/{branch} …"
                     ));
-                    interruptible_output(command(root).args([
-                        "update-ref", "-m", "worktree-add: fast-forward", &reference, to, from,
-                    ])).with_context(|| format!("Failed to fast-forward '{branch}' to origin/{branch}. If '{branch}' changed while worktree-add was running, re-run it."))?;
+                    super::guarded_refs::Change::FastForward { from, to }
+                        .apply(root, branch)
+                        .with_context(|| format!("Failed to fast-forward '{branch}' to origin/{branch}. If '{branch}' changed while worktree-add was running, re-run it."))?;
                 }
                 ensure!(
-                    commit(root, &reference)?.is_some(),
-                    "The existing local branch disappeared before checkout"
+                    ref_commit(root, &reference)?.as_ref()
+                        == Some(fast_forward.as_ref().unwrap_or(from)),
+                    "The existing local branch changed before checkout"
                 );
                 return Ok(Checkout::Existing);
             }
-            Source::Origin => origin_ref(branch),
-            Source::Head => String::from("HEAD"),
+            Source::Origin { tip, .. } => tip.as_str(),
+            Source::Head(head) => {
+                let Some(start) = head.start.as_deref() else {
+                    return Ok(Checkout::Unborn);
+                };
+                start
+            }
         };
-        let Some(start) = commit(root, &upstream)? else {
-            ensure!(
-                matches!(self.source, Source::Head),
-                "Fetched branch '{upstream}' no longer exists"
-            );
-            return Ok(Checkout::Unborn);
-        };
-        let pending = PendingTracking::capture(self)?;
-        let branch_command = |args: &[&str]| {
-            log.step(format!("git {}", args.join(" ")));
-            output_without_cancellation(command(root).args(args)).map(|_| ())
-        };
-        if matches!(self.source, Source::Origin) {
-            // Separate ref creation from upstream configuration, which can fail after Git writes the ref.
-            branch_command(&["branch", "--no-track", "--", branch, &start])?;
-        } else {
-            branch_command(&["branch", "--", branch, &upstream])?;
+        plan.check_tracking_unchanged()?;
+        let args = ["branch", "--no-track", "--", branch, start];
+        log.step(format!("git {}", args.join(" ")));
+        plan.source.verify_start(root, branch)?;
+        let creation =
+            crate::process::run_diagnostic(command(root).args(args)).and_then(|status| {
+                ensure!(status.success(), "git branch failed ({status})");
+                Ok(())
+            });
+        if let Err(error) = creation {
+            if !matches!(ref_commit(root, &reference), Ok(None)) {
+                log.warn(format!("Could not confirm creation of branch '{branch}'. Leaving it untouched. Inspect `git branch --list` before retrying."));
+            }
+            return Err(error);
         }
-        let created = created.insert(CreatedBranch {
+        let created = self.created_branch.insert(CreatedBranch {
             start,
             tracking: None,
         });
-        let tracking = if matches!(self.source, Source::Origin) {
-            branch_command(&[
-                "branch",
-                &format!("--set-upstream-to={upstream}"),
-                "--",
-                branch,
-            ])
-        } else {
-            Ok(())
-        };
-        created.tracking = Some(pending.confirm()?);
-        tracking?;
+        plan.publish_tracking(start, &mut created.tracking)?;
+        ensure!(
+            ref_commit(root, &reference)?.as_deref() == Some(start),
+            "Branch '{branch}' no longer matches the planned start point; refusing checkout"
+        );
         Ok(Checkout::Existing)
     }
 
-    fn remove_reserved(&self, reserved: &Handle, checkout_attempted: bool) -> Result<()> {
-        let dest = &self.destination;
-        match fs::symlink_metadata(dest) {
-            Ok(info) => ensure!(
-                info.is_dir() && &Handle::from_path(dest)? == reserved,
-                "Destination was replaced; leaving its new contents untouched"
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => (),
-            Err(error) => return Err(error.into()),
-        }
-        if checkout_attempted && Worktrees::read(&self.root)?.contains(dest) {
-            output_without_cancellation(command(&self.root).args([
-                OsStr::new("worktree"),
-                "remove".as_ref(),
-                "--force".as_ref(),
-                "--".as_ref(),
-                dest.as_os_str(),
-            ]))?;
-        } else if let Err(error) = fs::remove_dir(dest)
-            && error.kind() != ErrorKind::NotFound
-        {
-            bail!(
-                "Cannot remove reserved directory '{}': {error}",
+    fn checkout_registration(&self, dest: &Path) -> Result<(Worktrees, Registration)> {
+        let worktrees = Worktrees::read(&self.plan.root)?;
+        ensure!(
+            self.directory.present_at(dest)?,
+            "Reserved directory disappeared"
+        );
+        ensure!(
+            worktrees.checked_out(&self.plan.branch) == Some(dest),
+            "Expected branch '{}' at '{}'; leaving the checkout untouched",
+            self.plan.branch,
+            dest.display()
+        );
+        if !matches!(&self.plan.source, Source::Head(head) if head.start.is_none()) {
+            ensure!(
+                ref_commit(&self.plan.root, &local_ref(&self.plan.branch))?.is_some(),
+                "Branch '{}' no longer points to a commit; leaving the checkout at '{}' untouched",
+                self.plan.branch,
                 dest.display()
             );
         }
-        Ok(())
+        let registration = Registration::read_checkout_link(worktrees.common(), dest)?;
+        Ok((worktrees, registration))
     }
 
-    fn delete_created_branch(&self, created: &CreatedBranch<'_>, log: &Logger) -> Result<()> {
-        let branch = &self.branch;
+    fn verify_checkout(&self, dest: &Path) -> Result<Worktrees> {
+        let (worktrees, current) = self.checkout_registration(dest)?;
+        ensure!(
+            self.registration.as_ref() == Some(&current),
+            "Checkout registration changed; leaving it untouched"
+        );
+        Ok(worktrees)
+    }
+
+    fn remove_reserved(self) -> Result<()> {
+        let dest = &self.plan.destination;
+        if let Some(registration) = &self.registration {
+            let verify = |candidate: &Path| -> Result<()> {
+                let worktrees = self.verify_checkout(candidate)?;
+                worktrees
+                    .removable_registration(candidate)?
+                    .context("Registration disappeared; refusing rollback")?
+                    .require_rollback(registration)?;
+                ensure!(
+                    self.directory.present_at(candidate)?,
+                    "Reserved directory disappeared"
+                );
+                Ok(())
+            };
+            verify(dest)?;
+            self.directory.stage_checkout(&self.plan.root, |staged| {
+                verify(staged)?;
+                protected_git_output(
+                    command(&self.plan.root)
+                        .args(["worktree", "remove", "--force", "--"])
+                        .arg(staged),
+                )?;
+                Ok(())
+            })?;
+        } else {
+            ensure!(
+                !Worktrees::read(&self.plan.root)?.contains(dest),
+                "Cannot confirm this run created the checkout; inspect `git worktree list` and the destination before retrying"
+            );
+            self.directory.release()?;
+        }
+        Ok(())
+    }
+}
+impl CreatedBranch<'_> {
+    fn delete_if_unchanged(&self, plan: &WorktreePlan, log: &Logger) -> Result<()> {
+        let branch = &plan.branch;
         let reference = local_ref(branch);
-        let Some(current) = commit(&self.root, &reference)? else {
+        let Some(current) = ref_commit(&plan.root, &reference)? else {
             return Ok(());
         };
-        if let Some(path) = Worktrees::read(&self.root)?.checked_out(branch) {
-            log.warn(format!(
-                "Keeping branch '{branch}' because it is checked out at {path:?}."
-            ));
-        } else if current != created.start {
+        if current != self.start {
             log.warn(format!("Keeping branch '{branch}' because it no longer points at the commit this run created it at."));
         } else {
-            run(
-                &self.root,
-                &["update-ref", "--no-deref", "-d", &reference, &created.start],
-            )?;
+            super::guarded_refs::Change::Delete { start: self.start }.apply(&plan.root, branch)?;
             log.warn(format!(
                 "Deleted branch '{branch}', which this run created."
             ));
-            let tracking = created.tracking.as_ref().context(
-                "Could not verify branch configuration after creation; leaving it untouched",
-            )?;
-            tracking.restore()?;
+            if let Some(tracking) = &self.tracking {
+                tracking.restore()?;
+            }
         }
         Ok(())
     }

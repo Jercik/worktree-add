@@ -25,13 +25,13 @@ use process::{check_interrupted, interrupted};
 struct Options {
     /// Branch name for the worktree
     branch: String,
-    /// Open the worktree in an app (repeatable)
+    /// Open the worktree in an app (repeatable). The next argument counts as the name even if it looks like a flag. Put --dry-run before --app when previewing
     #[arg(short, long, allow_hyphen_values = true, value_name = "NAME")]
     app: Vec<String>,
     /// Open using WORKTREE_ADD_APP or the OS default handler
     #[arg(short, long)]
     open: bool,
-    /// Allow a new branch from HEAD without a freshness check if the branch is missing locally and the origin query fails. This still contacts origin and does not bypass fetch failures
+    /// Allow a new branch from HEAD without a freshness check if the branch is missing locally and the query for that branch on origin fails. This still contacts origin and does not bypass fetch failures
     #[arg(long)]
     offline: bool,
     /// Skip checking whether the current branch is behind origin when creating a branch from HEAD
@@ -43,8 +43,17 @@ struct Options {
     /// Skip dependency installation and Next.js type generation
     #[arg(long)]
     no_setup: bool,
-    /// Approve moving an existing destination to trash without prompting. For a linked worktree, you must first back up its staged changes outside that worktree because Git may prune its index
-    #[arg(short, long)]
+    #[arg(short, long, help = concat!(
+        "Before using --yes:\n",
+        "- Preview with --dry-run. Different branches can share a destination.\n",
+        "- Check for worktrees of other repositories at or inside it.\n",
+        "  Their locks won’t prevent replacement.\n",
+        "- Back up any linked worktree’s staged changes outside the destination.\n",
+        "\n",
+        "This flag moves the destination to trash without prompting.\n",
+        "A linked worktree’s registration and index go to trash as a\n",
+        "separate item only if registered with this repository."
+    ))]
     yes: bool,
     /// Preview the operation without making changes
     #[arg(long)]
@@ -57,6 +66,8 @@ struct Options {
     verbose: bool,
 }
 
+type Step<'a> = &'a dyn Fn() -> Result<()>;
+
 fn run(options: Options, log: &Logger) -> Result<()> {
     process::install_handler()?;
     let plan = git::WorktreePlan::prepare(
@@ -67,28 +78,32 @@ fn run(options: Options, log: &Logger) -> Result<()> {
         log,
     )?;
     check_interrupted()?;
-    if !destination::clear(&plan, options.yes, options.interactive, log)? {
+    if !destination::clear(&plan, options.yes, options.interactive)? {
         return check_interrupted();
     }
-    plan.create(log, || {
-        check_interrupted()?;
+    let copy = || {
         if options.no_copy {
-            log.skipped("copying untracked and ignored local files (--no-copy).")?;
+            log.skipped("copying untracked and ignored local files (--no-copy).")
         } else {
-            files::copy_untracked_files(&plan.root, &plan.destination, log)?;
+            files::copy_untracked_files(plan.root(), plan.destination(), log)
         }
-        check_interrupted()?;
+    };
+    let setup = || {
         if options.no_setup {
             log.skipped(
                 "project setup (--no-setup): dependency installation and Next.js type generation.",
-            )?;
+            )
         } else {
-            project::setup(&plan.destination, log)?;
+            project::setup(plan.destination(), log)
         }
-        check_interrupted()?;
-        apps::open(&plan.destination, &options.app, options.open, log)?;
-        check_interrupted()
-    })
+    };
+    let launch = apps::launch_step(plan.destination(), &options.app, options.open, log);
+    let steps: [Step<'_>; 2] = [&copy, &setup];
+    plan.create(
+        steps
+            .into_iter()
+            .chain(launch.as_ref().map(|step| step as Step<'_>)),
+    )
 }
 
 fn write_stdout(message: std::fmt::Arguments<'_>) -> io::Result<()> {
@@ -131,9 +146,12 @@ fn main() -> ExitCode {
     };
     let log = Logger::new(options.verbose, options.dry_run);
     let result = run(options, &log);
-    if interrupted() {
-        log.warn("Received SIGINT. Aborting.");
-        return ExitCode::from(130);
+    if let Some((signal, code)) = process::interruption() {
+        if let Err(error) = &result {
+            process::report_interrupted(error);
+        }
+        log.warn(format!("Received {signal}. Aborting."));
+        return ExitCode::from(code);
     }
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use super::nul_fields;
 use crate::Logger;
-use crate::git::{command, output_without_cancellation};
+use crate::git::{command, probe, protected_git_output};
 
 const GENERATED_DIRS: &[&[u8]] = &[
     b"node_modules",
@@ -104,7 +104,61 @@ fn nested_root<'a>(
     Ok(None)
 }
 
+// With lazy fetching disabled, ls-files can silently skip a missing ignore blob.
+fn check_preview_ignores(source: &Path) -> Result<()> {
+    let mut query = probe(source);
+    for mode in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        query.env_remove(mode);
+    }
+    let index = protected_git_output(query.args([
+        "ls-files",
+        "-t",
+        "--stage",
+        "-z",
+        "--full-name",
+        "--",
+        ":(glob)**/.gitignore",
+    ]))?;
+    for entry in nul_fields(&index)? {
+        let Some(sparse) = entry.strip_prefix(b"S ") else {
+            continue;
+        };
+        let Some(tab) = sparse.iter().position(|&b| b == b'\t') else {
+            bail!("Invalid Git index entry for .gitignore");
+        };
+        let (header, path) = sparse.split_at(tab);
+        let path = path
+            .strip_prefix(b"\t")
+            .expect("the separator is at the split");
+        if let Some(file) = native_path(path) {
+            let ignore = source.join(file);
+            match metadata(&ignore) {
+                Ok(Some(_)) => continue,
+                Err(error) if error.kind() == ErrorKind::NotADirectory => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Checking {}", ignore.display()));
+                }
+                Ok(None) => (),
+            }
+        }
+        let oid = str::from_utf8(header)?
+            .split_ascii_whitespace()
+            .nth(1)
+            .context("Missing .gitignore blob ID in the index")?;
+        protected_git_output(probe(source).args(["cat-file","-e",oid])).with_context(||format!("Cannot preview local files without the indexed {}. Fetch the missing object or use --no-copy.",display_path(path)))?;
+    }
+    Ok(())
+}
+
 pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logger) -> Result<()> {
+    if log.dry_run {
+        check_preview_ignores(source)?;
+    }
     let mut seen = HashSet::new();
     let mut nested = HashMap::new();
     let mut warned = HashSet::new();
@@ -121,7 +175,12 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
         if ignored {
             args.push("--ignored");
         }
-        let bytes = output_without_cancellation(command(source).args(args))?;
+        let mut git = if log.dry_run {
+            probe(source)
+        } else {
+            command(source)
+        };
+        let bytes = protected_git_output(git.args(args))?;
         for entry in nul_fields(&bytes)? {
             crate::check_interrupted()?;
             if generated(entry) || !seen.insert(entry.to_vec()) {

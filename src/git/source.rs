@@ -1,19 +1,159 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{SymbolicHead, commit, fetch, local_ref, normalize, origin_head, origin_ref, run};
+use super::{
+    SymbolicHead, commit, local_ref, normalize, optional, origin_head, origin_ref, ref_commit, run,
+};
 use crate::Logger;
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FetchSource {
+    Requested(String),
+    Separate(String),
+}
 pub(super) enum Source {
     Local {
-        fast_forward: Option<(String, String)>,
+        tip: String,
+        fast_forward: Option<String>,
     },
+    Origin {
+        tip: String,
+        sources: BTreeSet<FetchSource>,
+    },
+    Head(Head),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Head {
+    pub reference: Option<SymbolicHead>,
+    pub start: Option<String>,
+}
+
+impl Head {
+    fn read(root: &Path) -> Result<Self> {
+        let reference = SymbolicHead::read(root)?;
+        let start = ref_commit(root, "HEAD")?;
+        if start.is_none() {
+            ensure!(reference.is_some(), "Cannot resolve detached HEAD");
+            ensure!(
+                commit(root, "HEAD")?.is_none(),
+                "Cannot create an orphan branch: another reference resolves as HEAD. Rename that reference before retrying."
+            );
+        }
+        Ok(Self { reference, start })
+    }
+
+    fn for_checkout(root: &Path) -> Result<Self> {
+        let head = Self::read(root)?;
+        if head.start.is_none() {
+            check_unborn(root)?;
+        }
+        Ok(head)
+    }
+}
+
+pub(super) enum TrackingBase<'a> {
     Origin,
-    Head,
+    Head(&'a SymbolicHead),
+}
+
+pub(super) enum Expected<'a> {
+    Local(String, Option<&'a str>),
+    Fetched(String, &'a str),
+    Head(&'a Head),
+}
+
+impl Expected<'_> {
+    pub(super) fn target(&self) -> (&std::ffi::OsStr, Option<&str>) {
+        match self {
+            Self::Local(name, tip) => (name.as_ref(), *tip),
+            Self::Fetched(name, tip) => (name.as_ref(), Some(tip)),
+            Self::Head(head) => (
+                head.reference
+                    .as_ref()
+                    .map_or_else(|| std::ffi::OsStr::new("HEAD"), |name| name.0.as_os_str()),
+                head.start.as_deref(),
+            ),
+        }
+    }
+
+    fn verify(&self, root: &Path, branch: &str) -> Result<()> {
+        match self {
+            Self::Local(name, tip) => ensure!(
+                ref_commit(root, name)?.as_deref() == *tip,
+                "Local branch '{branch}' changed after planning. Re-run worktree-add."
+            ),
+            Self::Fetched(name, tip) => ensure!(
+                ref_commit(root, name)?.as_deref() == Some(*tip),
+                "Fetched branch 'origin/{branch}' changed after planning. Re-run worktree-add."
+            ),
+            Self::Head(head) => ensure!(
+                *head == &Head::read(root)?,
+                "HEAD changed after checking the start point. Re-run worktree-add."
+            ),
+        }
+        Ok(())
+    }
 }
 
 impl Source {
+    pub fn tracking_base(&self, root: &Path, branch: &str) -> Result<Option<TrackingBase<'_>>> {
+        match self {
+            Self::Local { .. } => Ok(None),
+            Self::Origin { sources, .. } => {
+                let current = OriginFetch::read(root, branch)?;
+                ensure!(
+                    &current.sources == sources,
+                    "The fetch mapping changed after source verification"
+                );
+                current.require_tracking()?;
+                Ok(Some(TrackingBase::Origin))
+            }
+            Self::Head(head) => Ok(head
+                .reference
+                .as_ref()
+                .filter(|_| head.start.is_some())
+                .map(TrackingBase::Head)),
+        }
+    }
+
+    pub fn verify_upstream(&self, dest: &Path, branch: &str) -> Result<()> {
+        if matches!(self, Source::Origin { .. }) {
+            self.tracking_base(dest, branch)?;
+            let reference = local_ref(branch);
+            ensure!(
+                optional(
+                    dest,
+                    &["for-each-ref", "--format=%(upstream)", "--", &reference]
+                )?
+                .as_deref()
+                    == Some(origin_ref(branch).as_str()),
+                "Expected '{branch}' to track origin/{branch}"
+            );
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn expected(&self, branch: &str) -> impl Iterator<Item = Expected<'_>> {
+        let fetched = |tip| Expected::Fetched(origin_ref(branch), tip);
+        let (local, dependency) = match self {
+            Self::Local { tip, fast_forward } => {
+                (Some(tip.as_str()), fast_forward.as_deref().map(fetched))
+            }
+            Self::Origin { tip, .. } => (None, Some(fetched(tip))),
+            Self::Head(head) => (None, Some(Expected::Head(head))),
+        };
+        std::iter::once(Expected::Local(local_ref(branch), local)).chain(dependency)
+    }
+
+    pub fn verify_start(&self, root: &Path, branch: &str) -> Result<()> {
+        self.expected(branch)
+            .try_for_each(|expected| expected.verify(root, branch))
+    }
+
     pub fn resolve(
         root: &Path,
         branch: &str,
@@ -21,71 +161,94 @@ impl Source {
         allow_stale: bool,
         log: &Logger,
     ) -> Result<Self> {
-        let local = commit(root, &local_ref(branch))?;
+        let local = ref_commit(root, &local_ref(branch))?;
         let remote = match origin_head(root, branch) {
             Ok(remote) => remote,
             Err(error) => {
                 crate::check_interrupted()?;
-                if local.is_some() {
+                if let Some(tip) = local {
                     log.warn(format!("Failed to query origin for '{branch}': {error}. Using existing local branch."));
-                    return Ok(Self::Local { fast_forward: None });
+                    return Ok(Self::Local {
+                        tip,
+                        fast_forward: None,
+                    });
                 }
                 log.warn(format!(
-                    "Failed to reach origin to check whether '{branch}' exists: {error}."
+                    "Could not check whether '{branch}' exists on origin: {error}."
                 ));
                 ensure!(
                     offline,
                     "No local branch '{branch}' exists. Refusing to branch from HEAD because the remote branch may already exist.\nRe-run with --offline to allow creating '{branch}' from HEAD if the origin query still fails."
                 );
-                check_unborn(root)?;
-                return Ok(Self::Head);
+                return Ok(Self::Head(Head::for_checkout(root)?));
             }
         };
-        if remote.is_none() {
-            if local.is_some() {
-                return Ok(Self::Local { fast_forward: None });
+        let Some(advertised) = remote else {
+            if let Some(tip) = local {
+                return Ok(Self::Local {
+                    tip,
+                    fast_forward: None,
+                });
             }
-            check_unborn(root)?;
+            let head = Head::for_checkout(root)?;
             if !allow_stale {
-                check_start(root, branch, log)?;
+                check_start(root, branch, &head, log)?;
             }
-            return Ok(Self::Head);
+            return Ok(Self::Head(head));
+        };
+        let fetch = OriginFetch::plan(root, branch)?;
+        if local.is_none() {
+            fetch.require_tracking()?;
         }
         if log.dry_run {
             log.preview(format!("Would fetch origin/{branch}"))?;
-            return Ok(if local.is_some() {
+            return Ok(if let Some(tip) = local {
                 log.plan_detail(format!("Local '{branch}' may be fast-forwarded after fetch if it is behind origin/{branch}."))?;
                 log.plan_detail("Dry run does not check local/remote divergence because it skips fetch; a real run may stop with a divergence error.")?;
-                Self::Local { fast_forward: None }
+                Self::Local {
+                    tip,
+                    fast_forward: None,
+                }
             } else {
-                Self::Origin
+                fetch.origin(advertised)
             });
         }
-        if let Err(error) = fetch(root, branch, log) {
-            crate::check_interrupted()?;
-            if local.is_some() {
-                log.warn(format!("Failed to fetch origin/{branch}: {error}. Using existing local branch (origin status unknown)."));
-                return Ok(Self::Local { fast_forward: None });
+        let remote = match fetch.execute(log) {
+            Ok(tip) => tip,
+            Err(FetchError::Missing(error)) => return Err(error),
+            Err(FetchError::Transport(error)) => {
+                crate::check_interrupted()?;
+                if let Some(tip) = local {
+                    log.warn(format!("Failed to fetch origin/{branch}: {error}. Using existing local branch (origin status unknown)."));
+                    return Ok(Self::Local {
+                        tip,
+                        fast_forward: None,
+                    });
+                }
+                bail!(
+                    "Failed to fetch origin/{branch}: {error}. Cannot proceed without a local branch.\nCheck your network/credentials and retry."
+                );
             }
-            bail!(
-                "Failed to fetch origin/{branch}: {error}. Cannot proceed without a local branch.\nCheck your network/credentials and retry."
-            );
-        }
-        let Some(_) = local else {
-            return Ok(Self::Origin);
         };
-        let local = commit(root, &local_ref(branch))?
+        let Some(_) = local else {
+            return Ok(fetch.origin(remote));
+        };
+        let local = ref_commit(root, &local_ref(branch))?
             .context("The local branch disappeared during fetch")?;
-        let remote = commit(root, &origin_ref(branch))?
-            .context("The fetched remote-tracking ref is missing")?;
         if local == remote {
-            return Ok(Self::Local { fast_forward: None });
+            return Ok(Self::Local {
+                tip: local,
+                fast_forward: None,
+            });
         }
         let (ahead, behind) = match counts(root, &local, &remote) {
             Ok(counts) => counts,
             Err(error) => {
                 log.warn(format!("Failed to compare local '{branch}' with origin/{branch}: {error}. Using existing local branch as-is."));
-                return Ok(Self::Local { fast_forward: None });
+                return Ok(Self::Local {
+                    tip: local,
+                    fast_forward: None,
+                });
             }
         };
         let fast_forward = match (ahead, behind) {
@@ -93,14 +256,17 @@ impl Source {
                 log.warn(format!("Local branch '{branch}' differs from origin/{branch}, but Git reports no ahead/behind differences. Using existing local branch."));
                 None
             }
-            (0, _) => Some((local, remote)),
+            (0, _) => Some(remote),
             (_, 0) => {
                 log.warn(format!("Local branch '{branch}' is ahead of origin/{branch} (ahead by {ahead}); using existing local branch as-is."));
                 None
             }
             _ => bail!("{}", diverged(branch, ahead, behind)),
         };
-        Ok(Self::Local { fast_forward })
+        Ok(Self::Local {
+            tip: local,
+            fast_forward,
+        })
     }
 }
 
@@ -121,9 +287,6 @@ fn counts(root: &Path, local: &str, remote: &str) -> Result<(u64, u64)> {
 }
 
 fn check_unborn(root: &Path) -> Result<()> {
-    if commit(root, "HEAD")?.is_some() {
-        return Ok(());
-    }
     let version = run(root, &["--version"])?;
     let mut parts = version
         .strip_prefix("git version ")
@@ -139,22 +302,22 @@ fn check_unborn(root: &Path) -> Result<()> {
         .parse::<u32>()?;
     ensure!(
         (major, minor) >= (2, 42),
-        "Creating a worktree in a repository with no commits needs git 2.42 or newer (found {major}.{minor})."
+        "Creating a worktree from a current branch with no commits needs Git 2.42 or newer (found {major}.{minor})."
     );
     Ok(())
 }
 
-fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
-    let Some(head) = SymbolicHead::read(root)? else {
+fn check_start(root: &Path, new_branch: &str, head: &Head, log: &Logger) -> Result<()> {
+    let Some(head_ref) = &head.reference else {
         return log.plan_detail("HEAD is detached; not checking whether it is behind origin.");
     };
-    let branch = head.local_branch()?;
-    let Some(remote) = origin_head(root, branch)
+    let branch = head_ref.local_branch()?;
+    let Some(mut remote) = origin_head(root, branch)
         .with_context(|| format!("Failed to check whether '{branch}' is behind origin/{branch}"))?
     else {
         return Ok(());
     };
-    let local = commit(root, "HEAD")?;
+    let local = &head.start;
     if local.as_deref() == Some(&remote) {
         return Ok(());
     }
@@ -163,11 +326,15 @@ fn check_start(root: &Path, new_branch: &str, log: &Logger) -> Result<()> {
             !log.dry_run,
             "Cannot compare '{branch}' with origin/{branch} without fetching its commit. A dry run does not fetch.\nUpdate '{branch}' from origin/{branch}, then retry. To create '{new_branch}' from the current HEAD anyway, pass --allow-stale."
         );
-        fetch(root, branch, log)?;
+        remote = OriginFetch::plan(root, branch)?
+            .execute(log)
+            .map_err(|error| match error {
+                FetchError::Transport(error) | FetchError::Missing(error) => error,
+            })?;
     }
     let (state, remedy) = match local {
         Some(local) => {
-            let (ahead, behind) = counts(root, &local, &remote)?;
+            let (ahead, behind) = counts(root, local, &remote)?;
             if behind == 0 {
                 return Ok(());
             }
@@ -217,15 +384,252 @@ fn diverged(branch: &str, ahead: u64, behind: u64) -> String {
         This can mean either a stale local branch-name collision or legitimate local commits plus new remote commits.\n\
         Refusing to reuse the local branch automatically.\n\
         Note: commands below use POSIX shell quoting. On Windows cmd.exe/PowerShell, adapt quoting for your shell.\n\
-        If you want to keep local commits, use your local branch directly:\n  git worktree add -- <path> {}\n  \
+        If you want to keep local commits, replace './new-worktree' with an unused destination and use your local branch directly:\n  git worktree add -- './new-worktree' {}\n  \
         # or merge/rebase '{branch}' with origin/{branch}, then retry.\n\
-        To work on the remote branch, run:\n  git fetch origin --prune\n  \
+        To work on the remote branch, run:\n  \
         # if '<branch>-old' already exists, pick a different archive name.\n  git branch -m -- {} {}\n  \
-        # or delete the stale local branch instead:\n  # git branch -D -- {}\n  worktree-add -- {}",
+        # Instead of renaming, force-delete only if you can discard the local-only commits.\n  # git branch -D -- {}\n  worktree-add -- {}",
         quote(branch),
         quote(branch),
         quote(&format!("{branch}-old")),
         quote(branch),
         quote(&arg)
     )
+}
+
+fn map_ref<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    if let Some((prefix, suffix)) = pattern.split_once('*') {
+        name.strip_prefix(prefix)?.strip_suffix(suffix)
+    } else {
+        (name == pattern).then_some("")
+    }
+}
+
+fn branch_match<'a>(pattern: &str, reference: &'a str) -> Option<&'a str> {
+    map_ref(pattern, reference).or_else(|| {
+        (reference.strip_prefix("refs/") == Some(pattern)
+            || reference.strip_prefix("refs/heads/") == Some(pattern))
+        .then_some("")
+    })
+}
+
+// Fetch expands remotes/... to refs/remotes/...; %(upstream) preserves the spelling.
+fn remote_destination(name: &str) -> &str {
+    name.strip_prefix("refs/")
+        .filter(|short| short.starts_with("remotes/"))
+        .unwrap_or(name)
+}
+
+enum FetchError {
+    Transport(anyhow::Error),
+    Missing(anyhow::Error),
+}
+
+struct OriginFetch<'a> {
+    root: &'a Path,
+    branch: &'a str,
+    sources: BTreeSet<FetchSource>,
+    destination: String,
+    upstream: Option<String>,
+}
+
+impl<'a> OriginFetch<'a> {
+    fn plan(root: &'a Path, branch: &'a str) -> Result<Self> {
+        let plan = Self::read(root, branch)?;
+        let expected = local_ref(branch);
+        for source in &plan.sources {
+            match source {
+                FetchSource::Requested(name) if name == &expected => (),
+                FetchSource::Requested(name) => verify_short_source(root, name, &expected)?,
+                FetchSource::Separate(name) => require_distinct_source(root, name, &expected)?,
+            }
+        }
+        Ok(plan)
+    }
+
+    fn origin(self, tip: String) -> Source {
+        Source::Origin {
+            tip,
+            sources: self.sources,
+        }
+    }
+
+    fn read(root: &'a Path, branch: &'a str) -> Result<Self> {
+        let destination = origin_ref(branch);
+        ensure!(
+            optional(root, &["symbolic-ref", "--quiet", &destination])?.is_none(),
+            "Refusing symbolic fetch destination '{destination}'"
+        );
+        let expected = local_ref(branch);
+        let specs = optional(
+            root,
+            &["config", "--null", "--get-all", "remote.origin.fetch"],
+        )?;
+        let mut sources = BTreeSet::new();
+        let mut upstream = None;
+        for spec in specs.iter().flat_map(|value| value.split_terminator('\0')) {
+            if let Some(excluded) = spec.strip_prefix('^') {
+                ensure!(
+                    map_ref(excluded, &expected).is_none(),
+                    "remote.origin.fetch excludes {expected}"
+                );
+                continue;
+            }
+            let Some((source, target)) = spec.strip_prefix('+').unwrap_or(spec).split_once(':')
+            else {
+                continue;
+            };
+            if let Some(part) = branch_match(source, &expected) {
+                let expanded = target.replacen('*', part, 1);
+                if upstream.is_none() && map_ref(source, &expected).is_some() {
+                    upstream = Some(expanded.clone());
+                }
+                if target.is_empty() {
+                    continue;
+                }
+                if remote_destination(&expanded) != remote_destination(&destination) {
+                    if source.starts_with("refs/") && map_ref(source, &expected).is_none() {
+                        sources.insert(FetchSource::Separate(source.to_owned()));
+                        continue;
+                    }
+                    bail!(
+                        "remote.origin.fetch maps {expected} to a different destination; expected {destination}"
+                    );
+                }
+            }
+            for name in [destination.as_str(), remote_destination(&destination)] {
+                if let Some(part) = map_ref(target, name) {
+                    ensure!(
+                        branch_match(source, &expected) == Some(part),
+                        "remote.origin.fetch maps a different source to {destination}; expected {expected}"
+                    );
+                    sources.insert(FetchSource::Requested(source.replacen('*', part, 1)));
+                }
+            }
+        }
+        ensure!(
+            sources
+                .iter()
+                .any(|source| matches!(source, FetchSource::Requested(_))),
+            "remote.origin.fetch does not map {expected} to {destination}; cannot fetch and compare origin/{branch}. To add the mapping, run `git remote set-branches --add origin <branch>` with the branch name quoted as one literal argument for your shell in place of <branch>"
+        );
+        Ok(Self {
+            root,
+            branch,
+            sources,
+            destination,
+            upstream,
+        })
+    }
+
+    fn require_tracking(&self) -> Result<()> {
+        let expected = local_ref(self.branch);
+        let destination = &self.destination;
+        ensure!(
+            self.upstream.as_deref() != Some(""),
+            "remote.origin.fetch has an empty destination for {expected} before its tracking mapping. Move the tracking mapping first so Git can resolve the upstream."
+        );
+        ensure!(
+            self.upstream.as_ref() == Some(destination),
+            "Cannot set up tracking for '{}'. Use fully qualified names in remote.origin.fetch: {expected}:{destination}. A short source can break git push and a short destination can make git status report a missing upstream.",
+            self.branch
+        );
+        Ok(())
+    }
+
+    fn execute(&self, log: &crate::Logger) -> Result<String, FetchError> {
+        log.step(format!("Fetching origin/{} …", self.branch));
+        let before = ref_commit(self.root, &self.destination).map_err(FetchError::Missing)?;
+        // Git can expand even refs/heads/topic to refs/heads/refs/heads/topic.
+        // Fetch objects only. Never publish a tip on the strength of that match.
+        super::network(
+            self.root,
+            &[
+                "fetch",
+                "--refmap=",
+                "--no-tags",
+                "origin",
+                "--",
+                &local_ref(self.branch),
+            ],
+        )
+        .map_err(FetchError::Transport)?;
+        self.publish_verified_tip(before.as_deref())
+            .map_err(FetchError::Missing)
+    }
+
+    fn publish_verified_tip(&self, before: Option<&str>) -> Result<String> {
+        let branch = self.branch;
+        let tip = origin_head(self.root, branch)
+            .with_context(|| format!("Cannot verify origin/{branch} after fetching"))?
+            .with_context(|| format!("Origin no longer advertises {}", local_ref(branch)))?;
+        ensure!(
+            commit(self.root, &tip)?.as_ref() == Some(&tip),
+            "Cannot verify commit {tip} for origin/{branch} after fetching. The branch may have changed; retry."
+        );
+        ensure!(
+            optional(self.root, &["symbolic-ref", "--quiet", &self.destination])?.is_none(),
+            "Refusing symbolic fetch destination '{}'",
+            self.destination
+        );
+        crate::check_interrupted()?;
+        if before != Some(tip.as_str()) {
+            super::interruptible_output(super::command(self.root).args([
+                "update-ref",
+                "--no-deref",
+                "-m",
+                "worktree-add: fetch",
+                &self.destination,
+                &tip,
+                before.unwrap_or(""),
+            ]))
+            .with_context(|| format!("Cannot update {} after fetching", self.destination))?;
+            crate::check_interrupted()?;
+        }
+        ensure!(
+            ref_commit(self.root, &self.destination)?.as_ref() == Some(&tip),
+            "Remote-tracking ref {} is missing or changed after fetching",
+            self.destination
+        );
+        Ok(tip)
+    }
+}
+
+// Even a full source may expand to a doubled branch name if its exact ref is missing.
+fn require_distinct_source(root: &Path, source: &str, expected: &str) -> Result<()> {
+    let advertised = super::network(root, &["ls-remote", "--refs", "--", "origin", source])?;
+    for record in super::advertised_refs(&advertised) {
+        if record?.1 == source.as_bytes() {
+            return Ok(());
+        }
+    }
+    bail!(
+        "Origin does not advertise {source}; remote.origin.fetch may map {expected} to a different destination"
+    )
+}
+fn verify_short_source(root: &Path, source: &str, expected: &str) -> Result<()> {
+    let remote_head = format!("refs/remotes/{source}/HEAD");
+    let advertised = super::network(root, &["ls-remote", "--", "origin", source, &remote_head])?;
+    let alternatives = [
+        source.to_owned(),
+        format!("refs/{source}"),
+        format!("refs/tags/{source}"),
+        format!("refs/heads/{source}"),
+        format!("refs/remotes/{source}"),
+        remote_head,
+    ];
+    let mut found = false;
+    for record in super::advertised_refs(&advertised) {
+        let (_, reference) = record?;
+        if reference == expected.as_bytes() {
+            found = true;
+        } else {
+            ensure!(
+                !alternatives.iter().any(|name| reference == name.as_bytes()),
+                "Ambiguous short fetch source '{source}'; use {expected} in remote.origin.fetch"
+            );
+        }
+    }
+    ensure!(found, "Origin no longer advertises {expected}");
+    Ok(())
 }

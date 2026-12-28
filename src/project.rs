@@ -64,7 +64,7 @@ impl<'a> Project<'a> {
 
     fn preview_setup(log: &Logger) -> Result<()> {
         log.preview(
-            "Would install dependencies if the new worktree’s root package.json parses as a JSON object. A missing file skips setup. A read or parse error stops the run.",
+            "Would install dependencies if the new worktree’s root package.json parses as a JSON object and the detected package manager is supported. A missing file skips setup. A read or parse error stops the run. With a root manifest, setup stops if the root or a checked ancestor contains rush.json or detection reports Rush. In that case, pass --no-setup and run rush install in the new worktree.",
         )?;
         log.preview("Would run next typegen if all checks pass after installation:")?;
         log.plan_detail(format!(
@@ -132,7 +132,7 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     let manager = updated.manager()?;
     let help = manager.next("--help");
     log.step(format!("Running {help} …"));
-    let output = process::output(help.command(destination).stdin(std::process::Stdio::null()));
+    let output = process::probe(&mut help.command(destination));
     check_interrupted()?;
     match output {
         Ok(output) if output.status.success() && offers_typegen(&output.stdout) => {
@@ -144,7 +144,7 @@ pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
             "Skipping next typegen: could not confirm support from the installed Next.js CLI.",
         ),
         Err(error) => log.warn(format!(
-            "Skipping next typegen: could not run {help}: {error}."
+            "Skipping next typegen: could not run {help}: {error:#}."
         )),
     }
     Ok(())

@@ -33,61 +33,102 @@ To build from source instead, run this from a checkout of the release you want:
 cargo install --locked --path .
 ```
 
-From inside the repository where you want a worktree:
-
-```sh
-worktree-add feature/login-form
-```
-
 ## What it does
 
 Running `worktree-add <branch>` from inside a repo:
 
 1. Normalizes `<branch>` by removing one prefix: `origin/foo`, `remotes/origin/foo`, `refs/remotes/origin/foo` and `refs/heads/foo` all name `foo`, and `refs/heads/origin/foo` names the local branch `origin/foo`.
-2. Refuses if that branch is already checked out in any worktree.
-3. Picks a destination next to your current repo: `../<repo>-<safe-branch>`.
+2. Stops if the branch is checked out or reserved by a rebase or bisect in any worktree. Also rejects symbolic local branch names and conflicts such as creating `feature/login` when `feature` exists.
+3. Picks a destination beside your current checkout using the main worktree’s directory name: `../<main-worktree-name>-<safe-branch>`.
+   - When Git lists the shared Git directory first and no main checkout is configured, the current checkout supplies the name. For example, from `dev` linked to a bare repository, `topic` goes to `../dev-topic`.
    - For a submodule, the destination sits beside the outermost parent repository, not inside it.
 4. Checks the requested branch before replacing anything at the destination:
-   - If the branch exists on `origin`, the tool fetches it. If a local branch also exists, the tool checks whether it can fast-forward. It keeps an ahead branch and stops before replacing the destination if the branches have diverged. If the query, fetch or comparison fails, the tool warns and uses the existing local branch.
+   - If the branch exists on `origin`, the tool checks that `remote.origin.fetch` maps it to `origin/<branch>`, then fetches it.
+     - A missing, conflicting or excluded mapping or a symbolic fetch destination stops the run before replacement.
+     - For a new tracking branch, use full names on both sides, for example `+refs/heads/*:refs/remotes/origin/*`. A short source can break `git push`. A short destination can make `git status` report the upstream as gone.
+     - An ambiguous short source also stops the run. For example, if `topic` could also name a tag, use `refs/heads/topic` in the fetch mapping.
+     - If a local branch also exists, the tool checks whether it can fast-forward. It keeps an ahead branch and stops before replacement if the branches have diverged.
+   - With a local branch, the tool warns and uses it if the initial origin query, fetch command or ahead/behind count fails. Without one, a failed fetch stops the run. After a successful fetch, the tool checks the exact branch name on `origin` again. It stops if it cannot verify that commit locally or update the remote-tracking ref to match it, even with a local branch.
    - If neither branch exists, the tool plans to branch from `HEAD`. It checks your current branch against the same branch on `origin` unless `HEAD` is detached or the current branch has no counterpart there. If your current branch is behind, update it and retry, or pass `--allow-stale` to skip this check.
-   - If the requested branch is missing locally and the query to `origin` fails, the tool stops unless you pass `--offline`. With that flag it can branch from `HEAD` without checking freshness. The flag does not skip the query or bypass a failed fetch.
-5. Before replacing a linked worktree, save any staged changes separately. Moving its directory to trash preserves the working files, but Git may prune the registration and index. If the destination exists, the tool stops unless you approve moving it to the system trash. Use `--yes` to approve without a prompt. To confirm first, run with `--interactive` and terminal stdin outside CI. With `CI=1` or `CI=true` (case-insensitive), or without terminal stdin, replacement requires `--yes`.
+   - If the requested branch is missing locally and the query for that branch on `origin` fails, the tool stops unless you pass `--offline`. With that flag it can branch from `HEAD` without checking freshness. The flag does not skip the query or bypass a failed fetch.
+5. If the destination exists, the tool stops unless you approve moving it to the system trash.
+   - In a non-bare repository without a shared `core.worktree` setting, running from a linked worktree never replaces an existing destination. Run from the main checkout instead. This can change the destination path.
+   - Back up staged changes outside the destination before replacing a linked worktree. For one registered with this repository, the tool moves the directory and the Git registration to trash separately. The registration includes the index and can include submodule data. For a worktree from another repository, only the directory goes to trash. Its registration stays in the other repository, where Git can prune it.
+   - The tool stages the destination in a private sibling directory before moving it to trash. Trash receives the staging path, not the original path. The tool prints both. On macOS and Linux, if the move fails, the tool tries to put the destination back without overwriting anything. If that fails too, see [Recover files after replacement or interrupted cleanup](#recover-files-after-replacement-or-interrupted-cleanup) before opening the saved directory.
+   - If this repository lists the destination as a linked worktree but its `.git` file is missing, the tool stops even if the directory is empty. A moved checkout can still use the old index. Repair the registration of any moved checkout. Only prune registrations you’ve confirmed are abandoned.
+   - If Git can’t locate a linked worktree, the tool checks for nested `.git` files before replacing a directory or rolling back a checkout. If it finds one, it stops. Repair the registration before retrying.
+   - Check for nested checkouts from unrelated repositories before approving a replacement. They can move to trash with their parent directory. If this repository has locked the destination, unlock it only after confirming replacement is safe. A lock in another repository won’t stop this tool from moving the directory to trash.
+   - Before approving replacement, check the destination with `--dry-run` from the checkout you’ll use. `feature/x` and `feature-x` map to the same directory. The preview shows the steps after approval without prompting or moving anything. It skips fetching, so it can’t tell you whether the local and remote branches have diverged.
+   - To approve at a prompt, run with `--interactive` and terminal stdin outside CI. With `CI=1` or `CI=true` (case-insensitive), or without terminal stdin, replacement requires `--yes`.
+   - `--yes` skips only the prompt. All safety checks still apply.
 6. Creates a Git worktree:
    - It reuses an existing local branch, applying any planned fast-forward after clearing the destination.
-   - Otherwise it creates a tracking branch from `origin/<branch>` or a new branch from `HEAD` as determined in step 4.
+   - Otherwise it creates a tracking branch from `origin/<branch>` or a new branch from `HEAD` as determined in step 4. If the starting point would be `HEAD` but it has no commit, the checkout starts on an orphan branch. Its name appears in `git branch --list` after the first commit. If another reference such as a tag named `HEAD` supplies a commit instead, worktree-add stops before creating the checkout.
    - On macOS, matching tracked files can share disk blocks with your current checkout on the same APFS volume. Editing either file leaves the other alone. Git uses its ordinary checkout when sharing would change the result, for example in a sparse checkout or when a file needs line-ending conversion.
-7. Copies untracked / ignored files into the new worktree, skipping heavy stuff
-   (`node_modules`, `dist`, `.next`, caches, virtualenvs, etc.).
+7. Copies untracked and ignored files into the new worktree unless you pass `--no-copy`. It skips some generated files and directories by name, including `node_modules`, `dist` and `.next`. Large files can still be copied.
    - If a local file conflicts with the new checkout, the tool keeps the version from the checkout. Use `--verbose` to see skipped conflicts.
-   - On the same APFS volume, copies of regular files share disk space until you edit them. Edits in one worktree do not change the other. Where cloning is unavailable, the files are copied normally.
+   - On macOS, copies of regular files on the same APFS volume can share disk space until you edit them. If cloning fails, the tool can copy the data normally. Edits in one worktree leave the other unchanged.
    - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. When the tool detects a nested repository, it warns on stderr, for example `Skipping sources/codex (nested git repository).`
-8. Checks for `package.json` at the new worktree root. With no root manifest, it skips installation and type generation, even if a subdirectory has a manifest. If the tool can’t read the file or parse it as a JSON object, the run fails before installation. Otherwise, the tool detects the package manager and installs dependencies.
+8. Checks the new worktree’s root `package.json` and installs dependencies unless you pass `--no-setup`.
+   - With no root `package.json`, setup skips installation and type generation, even if a subdirectory has a manifest.
+   - `--no-setup` skips installation, Next.js type generation and detection for both. Branch handling, ordinary Git hooks and local copying are unaffected. Add `--no-copy` to skip copying too. Run any needed setup yourself afterward.
+   - With a root `package.json`, setup stops before installation if it can’t read that file as a JSON object. Setup uses the detected package manager. Some declarations, including the exact values `yarn@berry` and `pnpm@6`, stop setup. For an unrecognized name, detection continues with lockfiles and ancestor directories and defaults to npm if it finds no manager.
+   - If detection reports Rush or finds `rush.json` in the project or an ancestor it checks during installation, pass `--no-setup`, then run `rush install` in the new worktree.
 9. After installation, runs `next typegen` only if all of the following hold:
-   - The root `package.json` declares `next` in `dependencies` or `devDependencies`.
+   - The root `package.json` has a nonempty string at `dependencies.next` or, if that entry is missing or null, at `devDependencies.next`.
    - An `app` or `pages` directory exists at the root or under `src/`.
    - The installed CLI’s help command succeeds and lists `typegen`.
 10. Tries to open the new worktree only on request. See [App control](#app-control).
 
-Pass `--no-copy` to skip copying untracked and ignored local files. Combine it with `--no-setup` to create a worktree without copying local files or running project setup.
+## Failures and interruptions
 
-Pass `--no-setup` to skip dependency installation and Next.js type generation, including their detection. Other steps run as usual, and ordinary Git hooks still apply. Run any needed setup yourself afterward.
+To block concurrent branch switches, `worktree-add` locks the index and `HEAD` of existing worktrees during fast-forward, branch cleanup and the move of an existing destination to trash. If another Git operation holds a lock, let it finish before retrying.
 
-Your original checkout is left untouched.
+On Unix, sending SIGINT or SIGTERM to `worktree-add` allows cleanup before exit (130 and 143 respectively). The first signal asks the current step to stop where it’s safe to do so. Cleanup, including deleting a branch the tool created, can continue. A second signal can force a stop, including during a blocked rollback or, on macOS, a blocked move to trash. Repeated signals can force an exit without cleanup, even if a hook left a pipe open.
 
-If a later step fails or you interrupt the run, the tool tries to remove the new worktree. It leaves a replacement directory untouched. Check cleanup warnings before retrying. It also tries to delete the branch if this run created it (from `HEAD` or from `origin/<branch>`) and the branch still points at the commit it was created at. When deleting the branch, the tool restores previous tracking settings only where the values still match the changes it expected from Git and saw after creation. Wait until the command exits before editing tracking settings for that branch: a concurrent edit that writes the same value as Git is indistinguishable from Git’s own change. A branch that existed before the run, gained commits, or is checked out in another worktree is kept.
+While another command has the terminal, Ctrl-C goes to that command and its foreground processes, not to `worktree-add`. This includes Git hooks, dependency installers and Next.js type generation. Ctrl-C can interrupt a rollback while one of its commands has the terminal. If a command handles the signal itself, `worktree-add` sees its exit code as an ordinary result and can continue instead of exiting 130. During the Yarn version and Next.js help checks, `worktree-add` keeps the terminal.
+
+Run `worktree-add` in the foreground. If a background installer stops to read the terminal, the tool ends that child job and reports an error.
+
+In a shell with job control, use Ctrl-Z to suspend a directly launched foreground command and `fg` to resume it. In a script or pipeline, press Ctrl-Z again if the prompt doesn’t return. A suspended command may need to resume before it can process a pending signal.
+
+### Recover files after replacement or interrupted cleanup
+
+A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the staging path in the error.
+
+If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
+
+To recover from trash, move the saved directory to a separate location by hand. A system restore may target the temporary staging directory, which the tool normally removes. Don’t run Git in the saved directory: an old `.git` file can point to the new checkout’s index. Copy the files you need without `.git`. You may be unable to restore the destination or any trashed registration to its original location.
+
+### Check for stale locks and unfinished cleanup
+
+A forced exit can leave Git lock files behind. Remove only the stale lock named in the error, and only after checking that no Git or `worktree-add` process is using it.
+
+If Git never confirmed creating a branch, inspect `git branch --list` before retrying. The tool leaves branches of uncertain ownership untouched.
+
+If `git worktree add` fails, including in a checkout hook, inspect `git worktree list` and the destination before retrying. The tool leaves any checkout there because another process may have created it.
+
+If a later step fails or you interrupt the run, the tool tries to move the new worktree into a private sibling directory for removal. It checks the directory, registration and checked-out branch before and after the move. If `worktree-add` detects initialized submodules, it stops before the move and leaves the checkout and its branch in place. If cleanup stops, inspect the reported paths and `git worktree list` before retrying. Another checkout may now occupy the original path. Remove only a checkout you can identify as this run’s, after saving work in it and its submodules.
+
+During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, gained commits or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
 
 ## Requirements
 
-- Git with `git worktree` support
-- Git 2.42 or newer to create a worktree in a repository with no commits yet. Older versions exit with an error that names the requirement.
+- Git 2.18 or newer. To preview a partial clone without downloading missing objects, use Git with `--no-lazy-fetch` support. If your Git lacks that option, the preview stops. If an indexed `.gitignore` is unavailable locally, fetch the missing object or preview with `--no-copy`.
+- To replace a destination, fast-forward or delete a newly created branch during cleanup: Git 2.27 or newer and `files` ref storage. With `reftable`, the tool cannot block concurrent branch switches, so it refuses replacement and fast-forward and leaves any newly created branch for you to inspect after a failure.
+- Git 2.42 or newer to create a worktree from a current branch with no commits, even if other branches have commits. Older versions exit with an error that names the requirement.
 - A package manager when `package.json` is present at the new worktree root, unless you pass `--no-setup`
 - If `origin` requires authentication, configure credentials ahead of time for remote access. Git terminal prompts are disabled.
 
 ## Usage
 
+Wait for other branch or worktree operations to finish before starting, and don’t start new ones until `worktree-add` exits. Git cannot lock out new registrations between the last check and a branch change or a move to trash.
+
+Wait for `worktree-add` to exit before editing files in the new worktree or the branch’s tracking settings. Cleanup after a failure or interruption can discard uncommitted changes. Cleanup can also undo a tracking edit of yours that sets the same value `worktree-add` wrote.
+
 ```bash
 # inside /my/path/my-app
-worktree-add <branch> [options]
+worktree-add feature/login-form
 ```
 
 Run this from any directory inside your checkout. Use `worktree-add --help` to see all options.
@@ -101,27 +142,29 @@ Destination directory (assuming repo named `my-app`):
 
 ## Choose a local branch
 
-This example selects the local branch with the newest tip commit among those
-not already checked out. The full `refs/heads/` name keeps a
+This example needs Git 2.23 or newer for `%(worktreepath)`. It selects the local branch with the newest tip commit among those
+not already checked out, excluding symbolic aliases. The full `refs/heads/` name keeps a
 local branch such as `origin/example` from being read as `origin`'s `example`:
 
 ```bash
 ref=$(git for-each-ref --sort=-committerdate \
-  --format='%(if)%(worktreepath)%(then)%(else)%(refname)%(end)' refs/heads \
+  --format='%(if)%(worktreepath)%(symref)%(then)%(else)%(refname)%(end)' refs/heads \
   | awk 'NF && !seen { print; seen = 1 }')
 if [ -n "$ref" ]; then
   worktree-add "$ref"
 fi
 ```
 
-For the first available feature branch by name, use `--sort=refname` and
-`refs/heads/feature/` instead.
+For the first feature branch by name that isn’t checked out, use `--sort=refname` and
+`refs/heads/feature/` instead. If Git has reserved the selected branch for an operation, choose another.
 
 ## App control
 
 After creating the worktree, the tool can open it in one or more apps. Nothing is opened by default.
 App names can launch programs on your machine, so use only values you trust. The tool trims surrounding whitespace except U+0085 (NEXT LINE). It also trims U+FEFF at the edges. It skips names that still contain control characters.
 Arguments are not parsed: values like `code -w` are treated as part of the app name and will likely fail.
+
+To preview, put `--dry-run` before `--app`. In `--app --dry-run`, the tool treats `--dry-run` as the app name and runs normally.
 
 1. `--app <name>` flag (repeatable): `worktree-add feature/foo --app ghostty --app code`
 2. `-o, --open`: `worktree-add feature/foo --open`
@@ -135,7 +178,7 @@ Otherwise, `--open` uses the names in `WORKTREE_ADD_APP` or opens the destinatio
 
 If the tool cannot launch an app, it warns and keeps the worktree.
 
-Platform note: on macOS the app value is passed to `open -a`, so use an application name like `Visual Studio Code` (or an `.app` path). On Linux/Windows it’s typically treated as an executable name/path.
+Platform note: on macOS the app value is passed to `open -a`, so use an application name like `Visual Studio Code` (or an `.app` path). On Linux, use an executable name or path. On Windows, PowerShell passes the value to `Start-Process` as `-FilePath`, which can also open an associated file.
 
 Terminal-based editors (vim/nvim/nano) are not supported via `--app` — apps are launched detached from the current terminal.
 

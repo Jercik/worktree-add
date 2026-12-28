@@ -45,8 +45,10 @@ impl fmt::Display for CommandLine {
     }
 }
 
+const RUSH_SETUP: &str = "Rush setup is not supported. Retry with --no-setup, then run rush install in the new worktree.";
+
+const RUSH_MARKER: &str = "rush.json";
 const LOCKFILES: &[(&str, &str)] = &[
-    ("rush.json", "pnpm"),
     ("aube-lock.yaml", "aube"),
     ("aube-workspace.yaml", "aube"),
     ("bun.lock", "bun"),
@@ -61,47 +63,70 @@ const LOCKFILES: &[(&str, &str)] = &[
     ("npm-shrinkwrap.json", "npm"),
 ];
 
-fn recognized_name(name: &str) -> Result<Option<Manager>> {
+fn recognized_name(name: &str, version: Option<&str>) -> Result<Option<Manager>> {
+    if let ("yarn", Some(variant @ "berry")) | ("pnpm", Some(variant @ "6")) = (name, version) {
+        bail!("Unsupported package manager: {name}@{variant}");
+    }
     Ok(Some(match name {
         "npm" => Manager::Npm,
         "pnpm" => Manager::Pnpm,
         "yarn" => Manager::Yarn,
         "bun" => Manager::Bun,
         "deno" => Manager::Deno,
-        "aube" | "upm" | "nub" | "pnpm-rush" | "yarn@berry" | "pnpm@6" => {
-            bail!("Unsupported package manager: {name}")
-        }
+        "rush" | "pnpm-rush" => bail!(RUSH_SETUP),
+        "aube" | "upm" | "nub" => bail!("Unsupported package manager: {name}"),
         _ => return Ok(None),
     }))
 }
 
-fn declared_name(manifest: &Map<String, Value>) -> Option<&str> {
+fn declared_name(manifest: &Map<String, Value>) -> Option<(&str, Option<&str>)> {
     if let Some(declaration) = manifest.get("packageManager").and_then(Value::as_str) {
-        return declaration
-            .strip_prefix('^')
-            .unwrap_or(declaration)
-            .split('@')
-            .next();
+        let declaration = declaration.strip_prefix('^').unwrap_or(declaration);
+        return Some(split_declaration(declaration));
     }
     let engine = manifest.get("devEngines")?.get("packageManager")?;
-    if engine
-        .get("version")
-        .is_some_and(|version| !version.is_null() && !version.is_string())
-    {
-        return None;
+    let name = engine.get("name")?.as_str()?;
+    match engine.get("version") {
+        Some(Value::String(version)) if !name.contains('@') => Some((name, Some(version))),
+        Some(Value::String(_) | Value::Null) | None => Some(split_declaration(name)),
+        _ => None,
     }
-    engine.get("name")?.as_str()
+}
+fn split_declaration(value: &str) -> (&str, Option<&str>) {
+    value
+        .split_once('@')
+        .map_or((value, None), |(name, version)| (name, Some(version)))
+}
+fn declared_manager(manifest: Option<&Map<String, Value>>) -> Result<Option<Manager>> {
+    manifest
+        .and_then(declared_name)
+        .map_or(Ok(None), |(name, version)| recognized_name(name, version))
+}
+#[derive(Clone, Copy)]
+enum Detection {
+    Install,
+    Ordinary,
+}
+fn manager_in(
+    directory: &Path,
+    manifest: Option<&Map<String, Value>>,
+    context: Detection,
+) -> Result<Option<Manager>> {
+    // A declared package manager can be Rush's backend, not the install entry point.
+    let declared = declared_manager(manifest);
+    if matches!(context, Detection::Install) || matches!(declared, Ok(None)) {
+        ensure!(!project_file(&directory.join(RUSH_MARKER))?, RUSH_SETUP);
+    }
+    match declared? {
+        Some(manager) => Ok(Some(manager)),
+        None => manager_by_lockfile(directory),
+    }
 }
 
-fn manager_in(directory: &Path, manifest: Option<&Map<String, Value>>) -> Result<Option<Manager>> {
-    if let Some(name) = manifest.and_then(declared_name)
-        && let Some(manager) = recognized_name(name)?
-    {
-        return Ok(Some(manager));
-    }
+fn manager_by_lockfile(directory: &Path) -> Result<Option<Manager>> {
     for (file, name) in LOCKFILES {
         if project_file(&directory.join(file))?
-            && let Some(manager) = recognized_name(name)?
+            && let Some(manager) = recognized_name(name, None)?
         {
             return Ok(Some(manager));
         }
@@ -111,7 +136,11 @@ fn manager_in(directory: &Path, manifest: Option<&Map<String, Value>>) -> Result
 
 impl Project<'_> {
     pub(super) fn manager(&self) -> Result<Manager> {
-        if let Some(manager) = manager_in(self.root, Some(&self.manifest))? {
+        self.detect(Detection::Ordinary)
+    }
+    fn detect(&self, context: Detection) -> Result<Manager> {
+        let local = manager_in(self.root, Some(&self.manifest), context)?;
+        if let Some(manager) = local {
             return Ok(manager);
         }
         for directory in self
@@ -120,7 +149,9 @@ impl Project<'_> {
             .skip(1)
             .take_while(|dir| dir.parent().is_some())
         {
-            if let Some(manager) = manager_in(directory, read_manifest(directory)?.as_ref())? {
+            if let Some(manager) =
+                manager_in(directory, read_manifest(directory)?.as_ref(), context)?
+            {
                 return Ok(manager);
             }
         }
@@ -128,7 +159,7 @@ impl Project<'_> {
     }
 
     pub(super) fn install_command(&self) -> Result<CommandLine> {
-        Ok(match self.manager()? {
+        Ok(match self.detect(Detection::Install)? {
             Manager::Npm if project_file(&self.root.join("package-lock.json"))? => {
                 CommandLine::new("npm", ["ci"])
             }
@@ -153,13 +184,8 @@ impl Manager {
 }
 
 fn yarn_install(cwd: &Path) -> Result<CommandLine> {
-    let output = crate::process::output(
-        Command::new("yarn")
-            .current_dir(cwd)
-            .arg("--version")
-            .stdin(std::process::Stdio::null()),
-    )
-    .context("Could not run yarn --version")?;
+    let output = crate::process::probe(Command::new("yarn").current_dir(cwd).arg("--version"))
+        .context("Could not run yarn --version")?;
     ensure!(
         output.status.success(),
         "yarn --version failed ({}): {}",
@@ -214,6 +240,50 @@ mod tests {
             yarn_install_from_version_output(b"2.0.0")?.to_string(),
             "yarn install --immutable"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rush_install_cannot_be_replaced_by_a_direct_package_manager_command() -> Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("rush.json"), "{}")?;
+        for manifest in ["{}", r#"{"packageManager":"pnpm@10"}"#] {
+            fs::write(root.path().join("package.json"), manifest)?;
+            let project = Project::load(root.path())?.context("missing manifest")?;
+            let error = project.install_command().unwrap_err().to_string();
+            assert!(
+                error.contains("--no-setup") && error.contains("rush install"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_inherited_rush_marker_does_not_select_pnpm() -> Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("rush.json"), "{}")?;
+        let child = root.path().join("workspace");
+        fs::create_dir(&child)?;
+        let error = fixture_project(&child)?.install_command().unwrap_err();
+        assert!(error.to_string().contains("Rush setup"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_rush_backends_are_not_install_commands() -> Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("rush.json"), "{}")?;
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"packageManager":"pnpm@10"}"#,
+        )?;
+        let child = root.path().join("workspace");
+        fs::create_dir(&child)?;
+        let project = fixture_project(&child)?;
+        assert!(matches!(project.manager()?, Manager::Pnpm));
+        let error = project.install_command().unwrap_err();
+        assert!(error.to_string().contains("Rush setup"), "{error}");
         Ok(())
     }
 
@@ -357,6 +427,41 @@ mod tests {
                 .manager()?,
             Manager::Bun
         );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_variants_do_not_fall_back_to_the_base_manager_or_a_lockfile() -> Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("package-lock.json"), "")?;
+        for (manifest, reason) in [
+            (
+                r#"{"packageManager":"yarn@berry"}"#,
+                "Unsupported package manager: yarn@berry",
+            ),
+            (
+                r#"{"packageManager":"pnpm@6"}"#,
+                "Unsupported package manager: pnpm@6",
+            ),
+            (
+                r#"{"packageManager":"^pnpm@6"}"#,
+                "Unsupported package manager: pnpm@6",
+            ),
+            (
+                r#"{"devEngines":{"packageManager":{"name":"yarn","version":"berry"}}}"#,
+                "Unsupported package manager: yarn@berry",
+            ),
+        ] {
+            fs::write(root.path().join("package.json"), manifest)?;
+            assert_eq!(
+                Project::load(root.path())?
+                    .expect("fixture manifest")
+                    .manager()
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
         Ok(())
     }
 

@@ -1,23 +1,29 @@
+use super::identity::contains_path;
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{
-    check_output, command, local_ref, os_string, output_without_cancellation, path_output, raw,
-};
+use super::{check_output, local_ref, os_string, path_output, protected_git_output, raw};
+
+pub(super) const PRUNE_ADVICE: &str = "check `git worktree prune --dry-run --verbose`. Run `git worktree prune` and retry only if every listed registration is safe to discard.";
+
+struct Worktree {
+    path: PathBuf,
+    branch: Option<Vec<u8>>,
+}
 
 pub(super) struct Worktrees {
-    primary: PathBuf,
-    entries: Vec<(PathBuf, Option<Vec<u8>>)>,
+    common: PathBuf,
+    primary: Option<PathBuf>,
+    entries: Vec<Worktree>,
 }
 
 impl Worktrees {
     pub fn read(root: &Path) -> Result<Self> {
         let common =
-            lexical_path(&root.join(path_output(root, &["rev-parse", "--git-common-dir"])?));
+            dunce::canonicalize(root.join(path_output(root, &["rev-parse", "--git-common-dir"])?))
+                .context("Cannot locate the shared Git directory")?;
         let config_path = common.join("config");
         let configured = path_output(
             root,
@@ -31,67 +37,121 @@ impl Worktrees {
                 "core.worktree".as_ref(),
             ],
         )?;
+        let current =
+            dunce::canonicalize(root.join(path_output(root, &["rev-parse", "--git-dir"])?))
+                .context("Cannot locate the current Git directory")?;
         let list = raw(root, &["worktree", "list", "--porcelain", "-z"])?;
         // Git before 2.36 supports porcelain but not its NUL-delimited form.
         let (output, delimiter) = if list.status.code() == Some(129) {
+            for path in [root, &common, Path::new(&configured)] {
+                ensure!(
+                    !path.as_os_str().as_encoded_bytes().contains(&b'\n'),
+                    "This Git cannot list a worktree path containing a newline. Use Git 2.36 or newer."
+                );
+            }
             (
-                output_without_cancellation(command(root).args([
-                    "worktree",
-                    "list",
-                    "--porcelain",
-                ]))?,
+                protected_git_output(super::probe(root).args(["worktree", "list", "--porcelain"]))?,
                 b'\n',
             )
         } else {
             (check_output(list, "worktree list")?, 0)
         };
-        let mut entries: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+        let mut entries: Vec<Worktree> = Vec::new();
+        let mut bare = false;
         for field in output.split(|&b| b == delimiter) {
             if let Some(path) = field.strip_prefix(b"worktree ") {
-                entries.push((PathBuf::from(os_string(path)?), None));
+                entries.push(Worktree {
+                    path: PathBuf::from(os_string(path)?),
+                    branch: None,
+                });
+            } else if field == b"bare" && entries.len() == 1 {
+                bare = true;
             } else if let Some(branch) = field.strip_prefix(b"branch ") {
                 entries
                     .last_mut()
                     .context("git listed a branch without its worktree path")?
-                    .1 = Some(branch.to_vec());
+                    .branch = Some(branch.to_vec());
             }
         }
-        let (first, _) = entries
+        let first = &mut entries
             .first_mut()
-            .context("git did not list the main worktree")?;
+            .context("git did not list the main worktree")?
+            .path;
         let primary = if !configured.as_os_str().is_empty() {
-            lexical_path(&common.join(configured))
-        } else if *first == common {
-            root.to_owned()
+            let path = common.join(configured);
+            let primary = dunce::canonicalize(&path).with_context(|| {
+                format!(
+                    "Cannot verify the main worktree at '{}' configured by core.worktree",
+                    path.display()
+                )
+            })?;
+            ensure!(
+                primary.metadata()?.is_dir(),
+                "The main worktree at '{}' is not a directory",
+                primary.display()
+            );
+            Some(primary)
+        } else if bare {
+            Some(first.clone())
+        } else if current == common {
+            Some(root.to_owned())
         } else {
-            first.clone()
+            None
         };
-        if *first == common {
+        if *first == common
+            && let Some(primary) = &primary
+        {
             *first = primary.clone();
         }
-        Ok(Self { primary, entries })
+        Ok(Self {
+            common,
+            primary,
+            entries,
+        })
     }
 
     pub fn checked_out(&self, branch: &str) -> Option<&Path> {
         let branch = local_ref(branch);
         self.entries
             .iter()
-            .find(|(_, b)| b.as_deref() == Some(branch.as_bytes()))
-            .map(|(p, _)| p.as_path())
+            .find(|tree| tree.branch.as_deref() == Some(branch.as_bytes()))
+            .map(|tree| tree.path.as_path())
     }
 
     pub fn contains(&self, path: &Path) -> bool {
-        self.entries.iter().any(|(p, _)| p == path)
+        self.entries.iter().any(|tree| tree.path == path)
     }
 
-    pub fn ensure_available(&self, branch: &str) -> Result<()> {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().map(|tree| tree.path.as_path())
+    }
+    pub fn primary(&self) -> Option<&Path> {
+        self.primary.as_deref()
+    }
+
+    pub fn available(root: &Path, branch: &str) -> Result<Self> {
+        let namespace = super::availability::Namespace::checked(root, branch)?;
+        let current = Self::read(root)?;
+        current.ensure_available(&namespace)?;
+        Ok(current)
+    }
+    pub fn common(&self) -> &Path {
+        &self.common
+    }
+    pub fn ensure_available(&self, namespace: &super::availability::Namespace<'_>) -> Result<()> {
+        let branch = namespace.branch;
         if let Some(path) = self.checked_out(branch) {
             bail!(
-                "Branch '{branch}' is already checked out in: {}\nYou cannot add another worktree for the same branch.\nOpen that worktree instead or remove it before retrying.\nIf that path no longer exists, run `git worktree prune` and retry.",
+                "Branch '{branch}' is already checked out in: {}\nYou cannot add another worktree for the same branch.\nOpen that worktree instead or remove it before retrying.\nIf the path is missing, {PRUNE_ADVICE}",
                 path.display()
             );
         }
-        Ok(())
+        for tree in &self.entries {
+            if let Some(name) = tree.branch.as_deref() {
+                namespace.check_reservation(name, &tree.path)?;
+            }
+        }
+        super::availability::check_reservations(&self.common, namespace)
     }
 
     pub fn destination(&self, root: &Path, branch: &str) -> Result<PathBuf> {
@@ -109,6 +169,10 @@ impl Worktrees {
         }
         let mut name = OsString::from(
             self.primary
+                .as_deref()
+                .or_else(|| self.entries.first().map(|tree| tree.path.as_path()))
+                .filter(|p| *p != self.common)
+                .unwrap_or(root)
                 .file_name()
                 .context("The main worktree has no directory name")?,
         );
@@ -118,22 +182,8 @@ impl Worktrees {
             .parent()
             .context("Cannot create a sibling of the filesystem root")?
             .join(name);
-        let mut holds_source = root.starts_with(&destination);
-        match fs::symlink_metadata(&destination) {
-            Ok(info) if info.is_dir() => {
-                let destination_handle = same_file::Handle::from_path(&destination)?;
-                for ancestor in root.ancestors() {
-                    if same_file::Handle::from_path(ancestor)? == destination_handle {
-                        holds_source = true;
-                        break;
-                    }
-                }
-            }
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-            _ => (),
-        }
         ensure!(
-            !holds_source,
+            !contains_path(&destination, root)?,
             "Destination '{}' holds the checkout you are running from.\nRefusing to replace it for branch '{branch}', which would discard that checkout.\nUse a branch name that maps to a different directory, or move this checkout first.",
             destination.display()
         );
@@ -141,7 +191,7 @@ impl Worktrees {
     }
 }
 
-fn lexical_path(path: &Path) -> PathBuf {
+pub(super) fn lexical_path(path: &Path) -> PathBuf {
     let mut result = PathBuf::new();
     for component in path.components() {
         if component == Component::ParentDir {
@@ -155,7 +205,7 @@ fn lexical_path(path: &Path) -> PathBuf {
 
 fn safe_segment(branch: &str) -> String {
     let mut out = String::new();
-    for c in branch.trim().chars() {
+    for c in branch.chars() {
         let c = if c.is_whitespace() || "\\/:*?\"<>|".contains(c) {
             '-'
         } else {
