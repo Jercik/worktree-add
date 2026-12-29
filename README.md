@@ -39,8 +39,9 @@ Running `worktree-add <branch>` from inside a repo:
 
 1. Normalizes `<branch>` by removing one prefix: `origin/foo`, `remotes/origin/foo`, `refs/remotes/origin/foo` and `refs/heads/foo` all name `foo`, and `refs/heads/origin/foo` names the local branch `origin/foo`.
 2. Stops if the branch is checked out or reserved by a rebase or bisect in any worktree. Also rejects symbolic local branch names and conflicts such as creating `feature/login` when `feature` exists.
-3. Picks a destination beside your current checkout using the main worktree’s directory name: `../<main-worktree-name>-<safe-branch>`.
-   - When Git lists the shared Git directory first and no main checkout is configured, the current checkout supplies the name. For example, from `dev` linked to a bare repository, `topic` goes to `../dev-topic`.
+3. Picks a destination beside your current checkout: `../<name>-<safe-branch>`. The name usually comes from the main worktree’s directory.
+   - From a linked worktree without a shared `core.worktree` setting, the tool uses the directory name from the first path in `git worktree list`. For example, with a main checkout named `split` and separate Git metadata at `store/.git`, Git lists `store` first, so `topic` goes to `../store-topic`.
+   - Without a shared `core.worktree` setting, if the first path is the shared Git directory itself, the tool uses the current checkout’s name instead. For example, from `dev` linked to a bare repository, `topic` goes to `../dev-topic`.
    - For a submodule, the destination sits beside the outermost parent repository, not inside it.
 4. Checks the requested branch before replacing anything at the destination:
    - If the branch exists on `origin`, the tool checks that `remote.origin.fetch` maps it to `origin/<branch>`, then fetches it.
