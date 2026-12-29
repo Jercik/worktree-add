@@ -34,7 +34,7 @@ impl<'a> Namespace<'a> {
                 "core.ignoreCase",
             ],
         )? == "true";
-        let refs = protected_git_output(super::probe(root).args([
+        let refs = protected_git_output(super::command_without_lazy_fetch(root).args([
             "for-each-ref",
             "--format=%(refname)",
             "refs/heads",

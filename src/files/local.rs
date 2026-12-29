@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 
 use super::nul_fields;
 use crate::Logger;
-use crate::git::{command, probe, protected_git_output};
+use crate::git::{command, command_without_lazy_fetch, protected_git_output};
 
 const GENERATED_DIRS: &[&[u8]] = &[
     b"node_modules",
@@ -106,7 +106,7 @@ fn nested_root<'a>(
 
 // With lazy fetching disabled, ls-files can silently skip a missing ignore blob.
 fn check_preview_ignores(source: &Path) -> Result<()> {
-    let mut query = probe(source);
+    let mut query = command_without_lazy_fetch(source);
     for mode in [
         "GIT_LITERAL_PATHSPECS",
         "GIT_GLOB_PATHSPECS",
@@ -150,7 +150,7 @@ fn check_preview_ignores(source: &Path) -> Result<()> {
             .split_ascii_whitespace()
             .nth(1)
             .context("Missing .gitignore blob ID in the index")?;
-        protected_git_output(probe(source).args(["cat-file","-e",oid])).with_context(||format!("Cannot preview local files without the indexed {}. Fetch the missing object or use --no-copy.",display_path(path)))?;
+        protected_git_output(command_without_lazy_fetch(source).args(["cat-file","-e",oid])).with_context(||format!("Cannot preview local files without the indexed {}. Fetch the missing object or use --no-copy.",display_path(path)))?;
     }
     Ok(())
 }
@@ -176,7 +176,7 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
             args.push("--ignored");
         }
         let mut git = if log.dry_run {
-            probe(source)
+            command_without_lazy_fetch(source)
         } else {
             command(source)
         };

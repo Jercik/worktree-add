@@ -140,7 +140,7 @@ pub fn command(cwd: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn probe(cwd: &Path) -> Command {
+pub(crate) fn command_without_lazy_fetch(cwd: &Path) -> Command {
     let mut git = command(cwd);
     git.env("GIT_NO_LAZY_FETCH", "1");
     git
@@ -200,18 +200,19 @@ pub(crate) fn protected_git_output(command: &mut Command) -> Result<Vec<u8>> {
 }
 
 fn raw<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Output> {
-    crate::process::protected_output(probe(cwd).args(args)).context("Could not run git")
+    crate::process::protected_output(command_without_lazy_fetch(cwd).args(args))
+        .context("Could not run git")
 }
 
 fn run(cwd: &Path, args: &[&str]) -> Result<String> {
-    let output = protected_git_output(probe(cwd).args(args))?;
+    let output = protected_git_output(command_without_lazy_fetch(cwd).args(args))?;
     Ok(String::from_utf8(output)?
         .trim_end_matches(['\r', '\n'])
         .to_owned())
 }
 
 fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
-    let mut git = probe(cwd);
+    let mut git = command_without_lazy_fetch(cwd);
     git.args(args);
     let output = crate::process::protected_output(&mut git).context("Could not run git")?;
     if output.status.code() == Some(1) {
@@ -261,7 +262,7 @@ fn os_string(bytes: &[u8]) -> Result<OsString> {
 }
 
 pub(crate) fn path_output<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<PathBuf> {
-    let output = protected_git_output(probe(cwd).args(args))?;
+    let output = protected_git_output(command_without_lazy_fetch(cwd).args(args))?;
     Ok(git_line(&output)?.into())
 }
 

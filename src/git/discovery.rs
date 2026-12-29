@@ -50,7 +50,11 @@ impl Worktrees {
                 );
             }
             (
-                protected_git_output(super::probe(root).args(["worktree", "list", "--porcelain"]))?,
+                protected_git_output(super::command_without_lazy_fetch(root).args([
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                ]))?,
                 b'\n',
             )
         } else {
