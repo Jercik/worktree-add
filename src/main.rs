@@ -1,5 +1,6 @@
 mod apps;
 mod destination;
+mod failure;
 mod files;
 mod git;
 mod logger;

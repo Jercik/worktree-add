@@ -5,7 +5,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
+use crate::failure::join_results;
+#[cfg(unix)]
+use crate::failure::with_cleanup;
 use crate::logger::write_diagnostic;
+
+fn child_result<T>(
+    work: Result<T, impl Into<anyhow::Error>>,
+    status: io::Result<ExitStatus>,
+) -> anyhow::Result<(T, ExitStatus)> {
+    join_results(work, status, "Could not wait for child process")
+}
 
 static INTERRUPT_SIGNAL: AtomicUsize = AtomicUsize::new(0);
 type Cancel = Box<dyn FnMut() + Send>;
@@ -122,20 +132,56 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+fn interruption_details(error: &anyhow::Error) -> String {
+    crate::failure::diagnostic_without(error, &|cause| cause.is::<Cancelled>())
+}
+
 pub fn report_interrupted(error: &anyhow::Error) {
-    let details: Vec<_> = error
-        .chain()
-        .filter(|cause| {
-            !cause
-                .downcast_ref::<io::Error>()
-                .and_then(io::Error::get_ref)
-                .is_some_and(|inner| inner.is::<Cancelled>())
-        })
-        .map(ToString::to_string)
-        .collect();
+    let details = interruption_details(error);
     if !details.is_empty() {
-        write_diagnostic(format_args!("{}", details.join(": ")));
+        write_diagnostic(format_args!("{details}"));
     }
+}
+
+#[test]
+fn interrupted_cleanup_reports_the_recovery_path_without_the_cancellation() {
+    let error = crate::failure::with_cleanup(
+        Err::<(), _>(interrupt_error().into()),
+        Err::<(), _>(anyhow::anyhow!("Inspect staging/tree")),
+        "Cleanup failed",
+    )
+    .unwrap_err();
+    assert_eq!(
+        interruption_details(&error),
+        "Cleanup failed: Inspect staging/tree"
+    );
+}
+
+#[test]
+fn failed_mask_restoration_preserves_the_interrupt_kind_and_reports_the_restore_error() {
+    let error = crate::failure::with_io_cleanup(
+        Err(interrupt_error()),
+        Err(io::Error::other("denied")),
+        "Signal mask restoration failed",
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(
+        interruption_details(&error.into()),
+        "Signal mask restoration failed: denied"
+    );
+}
+
+#[test]
+fn an_interrupted_cleanup_alone_does_not_leave_an_empty_label() {
+    let error = crate::failure::with_io_cleanup(
+        Ok(()),
+        Err(interrupt_error()),
+        "Signal mask restoration failed",
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert_eq!(interruption_details(&error.into()), "");
 }
 
 fn interrupt_error() -> io::Error {
@@ -223,7 +269,11 @@ fn during_handoff(action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let previous = SigSet::from(Signal::SIGTTOU).thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
     let result = action();
     #[cfg(unix)]
-    previous.thread_set_mask()?;
+    let result = crate::failure::with_io_cleanup(
+        result,
+        previous.thread_set_mask(),
+        "Signal mask restoration failed",
+    );
     result
 }
 
@@ -303,30 +353,9 @@ pub fn exchange(
     {
         let mut child = command.spawn()?;
         let result = interact(&mut child, &Foreground {});
-        let ((), status) = completed(result, child.wait())?;
+        let ((), status) = child_result(result, child.wait())?;
         Ok(status)
     }
-}
-
-pub(crate) fn completed<T, U, E: Into<anyhow::Error>>(
-    action: anyhow::Result<T>,
-    cleanup: Result<U, E>,
-) -> anyhow::Result<(T, U)> {
-    match (action, cleanup.map_err(Into::into)) {
-        (Err(first), Err(second)) => Err(first.context(format!("Cleanup also failed: {second:#}"))),
-        (action, cleanup) => Ok((action?, cleanup?)),
-    }
-}
-
-#[test]
-fn terminal_errors_preserve_the_recovery_path() {
-    let action: anyhow::Result<()> = Err(anyhow::anyhow!("Recover tree from staging/tree"));
-    let handoff = completed(action, Err::<(), _>(io::Error::other("handoff failed")));
-    let error = completed(handoff, Err::<(), _>(io::Error::other("restore failed"))).unwrap_err();
-    let message = format!("{error:#}");
-    assert!(message.contains("Recover tree from staging/tree"));
-    assert!(message.contains("handoff failed"));
-    assert!(message.contains("restore failed"));
 }
 
 pub fn confirmation_line() -> io::Result<String> {
@@ -475,7 +504,7 @@ impl TransactionChild<'_> {
         self.foreground.restore()?;
         let result = self.verify().and_then(|()| action());
         #[cfg(unix)]
-        let result = completed(result, self.foreground.handoff()).map(|(value, ())| value);
+        let result = with_cleanup(result, self.foreground.handoff(), "Terminal handoff failed");
         result
     }
 }
@@ -676,7 +705,10 @@ fn with_group<T>(
         })
     })()
     .inspect_err(|_| foreground.signal(Signal::SIGKILL))
-    .and_then(|(result, monitored)| completed(result, monitored).map(|(value, ())| value));
+    .and_then(|(result, monitored)| {
+        let ((), value) = join_results(monitored, result, None)?;
+        Ok(value)
+    });
     drop(registration);
     let status = child.wait();
     let restored = if foreground.tty.is_some() {
@@ -695,7 +727,11 @@ fn with_group<T>(
     } else {
         Ok(())
     };
-    let ((job, status), ()) = completed(completed(job, status), restored)?;
+    let (job, status) = with_cleanup(
+        child_result(job, status),
+        restored,
+        "Could not restore terminal control",
+    )?;
     Ok((status, job))
 }
 
@@ -719,7 +755,7 @@ fn run(command: &mut Command) -> anyhow::Result<Output> {
         }
     });
     let streams = read_streams(child.take_stdout(), child.take_stderr());
-    let ((stdout, stderr), status) = completed(streams.map_err(anyhow::Error::from), child.wait())?;
+    let ((stdout, stderr), status) = child_result(streams, child.wait())?;
     Ok(Output {
         status,
         stdout,
@@ -740,6 +776,21 @@ fn run_in_signal_subprocess() -> bool {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_transaction_refusal_keeps_its_own_diagnostic() {
+    let error = exchange(
+        InterruptPolicy::Cancellable,
+        &mut Command::new("/bin/cat"),
+        |_, _, _| anyhow::bail!("Destination changed; refusing replacement"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "Destination changed; refusing replacement"
+    );
 }
 
 #[cfg(unix)]

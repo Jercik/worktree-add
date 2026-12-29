@@ -7,6 +7,7 @@ use same_file::Handle;
 
 use super::{WorktreePlan, Worktrees, registration::RemovalRegistration};
 use crate::check_interrupted;
+use crate::failure::with_cleanup;
 
 use super::{
     discovery::PRUNE_ADVICE,
@@ -196,15 +197,19 @@ impl<'a> OwnedDirectory<'a> {
     }
 
     pub fn release(self) -> Result<()> {
-        if self.present_at(self.path)? {
-            fs::remove_dir(self.path).with_context(|| {
+        self.present_at(self.path)
+            .and_then(|present| {
+                if present {
+                    fs::remove_dir(self.path)?;
+                }
+                Ok(())
+            })
+            .with_context(|| {
                 format!(
                     "Cannot release reserved directory '{}'",
                     self.path.display()
                 )
-            })?;
-        }
-        Ok(())
+            })
     }
 }
 
@@ -254,7 +259,7 @@ impl WorktreePlan<'_> {
 }
 
 impl Replacement<'_> {
-    pub fn retire(self, trash: fn(&Path) -> Result<()>) -> Result<()> {
+    pub fn retire(self, trash: impl Fn(&Path) -> Result<()>) -> Result<()> {
         let plan = self.plan;
         let log = plan.log;
         ensure!(!log.dry_run, "A preview cannot retire a destination");
@@ -297,14 +302,16 @@ impl Replacement<'_> {
                     path.display()
                 )
             };
-            return finish(result, self.retire_registration(trash)).with_context(recovery);
+            return with_cleanup(result, self.retire_registration(trash), None)
+                .with_context(recovery);
         }
         result
     }
 
-    fn retire_registration(&self, trash: fn(&Path) -> Result<()>) -> Result<()> {
+    fn retire_registration(&self, trash: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
         let path = &self.plan.destination;
-        let reservation = OwnedDirectory::create(path).context("Keeping the Git registration")?;
+        const RETIRE_FAILURE: &str = "Could not retire worktree registration";
+        let reservation = OwnedDirectory::create(path).context(RETIRE_FAILURE)?;
         let retire = || -> Result<()> {
             let worktrees = Worktrees::read(&self.plan.root)?;
             worktrees.check_primary(path)?;
@@ -323,7 +330,11 @@ impl Replacement<'_> {
                 )
             })
         };
-        finish(retire(), reservation.release())
+        with_cleanup(
+            retire().context(RETIRE_FAILURE),
+            reservation.release(),
+            None,
+        )
     }
 
     fn move_approved(&self, trash: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
@@ -338,13 +349,16 @@ impl Replacement<'_> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             if let Err(error) = result {
                 use rustix::fs::{CWD, RenameFlags, renameat_with};
-                return match renameat_with(CWD, staged, CWD, path, RenameFlags::NOREPLACE) {
-                    Ok(()) => Err(error.context(format!("Restored '{}'", path.display()))),
-                    Err(reason) => anyhow::bail!(
-                        "{error:#}; could not restore '{}': {reason}",
-                        path.display()
-                    ),
-                };
+                return Err(
+                    match renameat_with(CWD, staged, CWD, path, RenameFlags::NOREPLACE) {
+                        Ok(()) => error.context(format!("Restored '{}'", path.display())),
+                        Err(reason) => crate::failure::combine(
+                            error,
+                            reason.into(),
+                            format!("Could not restore '{}'", path.display()),
+                        ),
+                    },
+                );
             }
             result
         })
@@ -371,7 +385,7 @@ fn with_staging(path: &Path, action: impl FnOnce(&Path) -> Result<()>) -> Result
     let name = path.file_name().context("Destination has no file name")?;
     let staging = builder.tempdir_in(parent)?.keep();
     let staged = staging.join(name);
-    finish(
+    with_cleanup(
         action(&staged),
         fs::remove_dir(&staging).with_context(|| {
             format!(
@@ -379,11 +393,8 @@ fn with_staging(path: &Path, action: impl FnOnce(&Path) -> Result<()>) -> Result
                 staged.display()
             )
         }),
+        None,
     )
-}
-
-fn finish(result: Result<()>, cleanup: Result<()>) -> Result<()> {
-    crate::process::completed(result, cleanup).map(|_| ())
 }
 
 #[test]
@@ -428,13 +439,77 @@ fn failed_trash_restores_the_original_only_into_a_vacant_location() {
             anyhow::bail!("unavailable");
         })
         .unwrap_err();
-    assert!(failure.to_string().contains("Inspect"));
     assert!(fs::read_dir(&plan.destination).unwrap().next().is_none());
     let saved = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().path().join("tree"))
         .find(|path| path.exists())
         .unwrap();
+    let diagnostic = format!("{failure:#}");
+    assert!(diagnostic.contains("unavailable"));
+    assert!(diagnostic.contains(&format!(
+        "Could not restore '{}'",
+        plan.destination.display()
+    )));
+    assert!(diagnostic.contains(&format!("Inspect '{}' for recovery", saved.display())));
+    assert!(!diagnostic.contains("Staging cleanup failed"));
     replacement.verify(&saved).unwrap();
     assert_eq!(fs::read(saved.join("keep")).unwrap(), b"valuable");
+}
+
+#[test]
+fn a_release_failure_does_not_blame_a_successful_registration_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap().join("repo");
+    fs::create_dir(&root).unwrap();
+    super::run(&root, &["init", "-b", "main", "--template="]).unwrap();
+    super::run(
+        &root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )
+    .unwrap();
+    super::run(&root, &["worktree", "add", "-b", "old", "../repo-topic"]).unwrap();
+    let log = crate::Logger::new(false, false);
+    super::run(&root, &["remote", "add", "origin", "."]).unwrap();
+    let plan = WorktreePlan::prepare(&root, "topic", false, true, &log).unwrap();
+    let saved = dir.path().join("saved-registration");
+    let error = plan
+        .replacement()
+        .unwrap()
+        .unwrap()
+        .retire(|path| {
+            if path.join(".git").is_file() {
+                fs::rename(path, dir.path().join("saved-tree"))?;
+            } else {
+                fs::rename(path, &saved)?;
+                fs::write(plan.destination.join("new-file"), "keep")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(saved.join("gitdir").is_file());
+    assert_eq!(
+        fs::read(plan.destination.join("new-file")).unwrap(),
+        b"keep"
+    );
+    let diagnostic = format!("{error:#}");
+    assert!(
+        diagnostic.contains("Cannot release reserved directory"),
+        "{diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("Could not retire worktree registration"),
+        "{diagnostic}"
+    );
 }

@@ -339,27 +339,30 @@ fn publish(destination: &Path, staged: StagedFiles) -> Result<Vec<Entry>> {
 
 fn remove_scratch(directory: TempDir) -> Result<()> {
     let path = directory.path().to_owned();
-    match directory.close() {
-        Ok(()) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
-        Err(error) => return Err(error.into()),
-    }
-    // A rejected clone can retain the source's immutable or append-only flags.
-    find_metadata(
-        &path,
-        &[
-            "-flags",
-            "+uchg,uappnd",
-            "-exec",
-            "/usr/bin/chflags",
-            "-h",
-            "nouchg,nouappnd",
-            "{}",
-            "+",
-        ],
-    )?;
-    fs::remove_dir_all(path)?;
-    Ok(())
+    let remove = || -> Result<()> {
+        match directory.close() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(error) => return Err(error.into()),
+        }
+        // A rejected clone can retain the source's immutable or append-only flags.
+        find_metadata(
+            &path,
+            &[
+                "-flags",
+                "+uchg,uappnd",
+                "-exec",
+                "/usr/bin/chflags",
+                "-h",
+                "nouchg,nouappnd",
+                "{}",
+                "+",
+            ],
+        )?;
+        fs::remove_dir_all(&path)?;
+        Ok(())
+    };
+    remove().with_context(|| format!("Could not remove scratch directory '{}'", path.display()))
 }
 
 fn staging_directory(destination: &Path) -> Result<Option<TempDir>> {
@@ -399,8 +402,7 @@ fn stage_and_publish(
             Ok(Vec::new())
         }
     };
-    remove_scratch(scratch)?;
-    result
+    crate::failure::with_cleanup(result, remove_scratch(scratch), None)
 }
 
 fn seed(source: &Path, destination: &Path, log: &Logger) -> Result<usize> {
