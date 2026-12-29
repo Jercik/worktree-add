@@ -133,7 +133,7 @@ worktree-add feature/login-form
 
 Run this from any directory inside your checkout. Use `worktree-add --help` to see all options.
 
-Destination directory (assuming repo named `my-app`):
+In this example, `/my/path/my-app` is the main worktree:
 
 ```text
 /my/path/my-app                     # current checkout
