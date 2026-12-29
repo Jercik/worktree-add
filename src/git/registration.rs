@@ -57,9 +57,27 @@ fn matches_directory(path: &Path, identity: &Handle) -> std::io::Result<bool> {
     super::identity::matches_handle(path, &info, identity)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CheckoutLocation<'a> {
+    pub original: &'a Path,
+    pub current: &'a Path,
+}
+
+impl<'a> CheckoutLocation<'a> {
+    pub fn at(path: &'a Path) -> Self {
+        Self {
+            original: path,
+            current: path,
+        }
+    }
+}
+
 // After staging, the original directory no longer exists. Resolve a relative
 // gitfile path's first parent without asking the filesystem to traverse that gap.
-fn linked_directory(file: &Path, original: &Path, current: &Path) -> Result<PathBuf> {
+fn linked_directory(
+    file: &Path,
+    CheckoutLocation { original, current }: CheckoutLocation<'_>,
+) -> Result<PathBuf> {
     let link = read_path(file, b"gitdir: ")?;
     if let Ok(relative) = link.strip_prefix("..") {
         return Ok(original
@@ -71,14 +89,13 @@ fn linked_directory(file: &Path, original: &Path, current: &Path) -> Result<Path
 }
 
 pub(super) fn check_unlisted_destination(
-    destination: &Path,
-    original: &Path,
+    location: CheckoutLocation<'_>,
     common: &Path,
 ) -> Result<()> {
-    let file = destination.join(".git");
+    let file = location.current.join(".git");
     match fs::symlink_metadata(&file) {
         Ok(info) if info.is_file() => {
-            let metadata = linked_directory(&file, original, destination)?;
+            let metadata = linked_directory(&file, location)?;
             match matches_directory(&metadata, &Handle::from_path(common)?) {
                 Ok(true) => bail!("Refusing to replace the main worktree"),
                 Ok(false) => (),
@@ -93,7 +110,7 @@ pub(super) fn check_unlisted_destination(
                 ensure!(
                     !matches_directory(&metadata, &Handle::from_path(&path)?)?,
                     "Unlisted linked worktree '{}' points to '{}'. Repair the registration before replacing it.",
-                    original.display(),
+                    location.original.display(),
                     path.display()
                 );
             }
@@ -296,16 +313,16 @@ impl RemovalRegistration {
         Ok(Self { entry, modules })
     }
 
-    pub fn require_checkout(&self, destination: &Path, checkout: &Path) -> Result<()> {
-        let target = checkout.join(".git");
+    pub(super) fn require_checkout(&self, location: CheckoutLocation<'_>) -> Result<()> {
+        let target = location.current.join(".git");
         match fs::symlink_metadata(&target) {
             Ok(info) => {
                 ensure!(
                     info.is_file(),
                     "Expected a linked worktree at '{}'",
-                    destination.display()
+                    location.original.display()
                 );
-                let name = linked_directory(&target, destination, checkout)?;
+                let name = linked_directory(&target, location)?;
                 ensure!(
                     matches_directory(&name, &self.entry.identity).with_context(|| format!(
                         "Cannot open registration '{}' named by '{}'",
@@ -313,11 +330,11 @@ impl RemovalRegistration {
                         target.display()
                     ))?,
                     "Worktree '{}' points to a different registration",
-                    destination.display()
+                    location.original.display()
                 );
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                exclude_nested_gitfiles(checkout, self.path())?;
+                exclude_nested_gitfiles(location.current, self.path())?;
                 exclude_nested_gitfiles(self.path(), self.path())?;
                 bail!(
                     "Missing linked worktree file '{}'. If the checkout moved, repair its registration before retrying. Only if the registration is abandoned, {}",
@@ -328,7 +345,9 @@ impl RemovalRegistration {
             Err(error) => return Err(error.into()),
         }
         for link in &self.modules {
-            link.verify(destination,checkout).with_context(||format!("Cannot verify submodule checkout '{}'. Repair the checkout’s gitfile and registration before retrying.",link.file.display()))?;
+            link.verify(location).with_context(|| {
+                format!("Cannot verify submodule checkout '{}'. Repair the checkout’s gitfile and registration before retrying.", link.file.display())
+            })?;
         }
         Ok(())
     }
@@ -358,7 +377,7 @@ struct ModuleLink {
 }
 
 impl ModuleLink {
-    fn verify(&self, original: &Path, current: &Path) -> Result<()> {
+    fn verify(&self, CheckoutLocation { original, current }: CheckoutLocation<'_>) -> Result<()> {
         let file = current.join(self.file.strip_prefix(original)?);
         if original == current {
             ensure!(
@@ -556,7 +575,10 @@ fn relative_registration_links_must_agree_and_identify_just_one_entry() {
     let common = root.join("common");
     let checked = |checkout: &Path| -> Result<PathBuf> {
         let registration = RemovalRegistration::find_unique_backlink(&common, &path)?;
-        registration.require_checkout(&path, checkout)?;
+        registration.require_checkout(CheckoutLocation {
+            original: &path,
+            current: checkout,
+        })?;
         Ok(registration.entry.path)
     };
     assert_eq!(checked(&path).unwrap(), entry);
@@ -691,17 +713,23 @@ fn staged_submodule_gitfiles_must_still_name_the_approved_registration() {
         "gitdir: ../../modules/child/worktrees/nested\n",
     )
     .unwrap();
-    link.verify(&original, &original).unwrap();
+    link.verify(CheckoutLocation::at(&original))
+        .expect("original submodule link must resolve");
     fs::rename(&original, &staged).unwrap();
-    link.verify(&original, &staged).unwrap();
+    let location = CheckoutLocation {
+        original: &original,
+        current: &staged,
+    };
+    link.verify(location)
+        .expect("staged submodule link must resolve");
     let file = staged.join("nested/.git");
     fs::write(&file, "gitdir: ../../modules/child\n").unwrap();
     assert!(
-        link.verify(&original, &staged)
+        link.verify(location)
             .unwrap_err()
             .to_string()
             .contains("no longer points")
     );
     fs::remove_file(file).unwrap();
-    assert!(link.verify(&original, &staged).is_err());
+    assert!(link.verify(location).is_err());
 }

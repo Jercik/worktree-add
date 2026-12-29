@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
 
-use super::{WorktreePlan, Worktrees, registration::RemovalRegistration};
+use super::{
+    WorktreePlan, Worktrees,
+    registration::{CheckoutLocation, RemovalRegistration},
+};
 use crate::check_interrupted;
 use crate::failure::with_cleanup;
 
@@ -40,7 +43,7 @@ impl Worktrees {
     pub fn removable_registration(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
         let current = self.isolated_registration(path)?;
         if let Some(entry) = &current {
-            entry.require_checkout(path, path)?;
+            entry.require_checkout(CheckoutLocation::at(path))?;
         }
         Ok(current)
     }
@@ -58,7 +61,7 @@ impl Worktrees {
             self.common().display()
         );
         self.ensure_isolated(path, &[path])?;
-        let registration = self.checked_registration(path, path)?;
+        let registration = self.checked_registration(CheckoutLocation::at(path))?;
         self.check_nested_worktrees(path, registration.as_ref())?;
         if let Some(registration) = &registration {
             registration.ensure_unlocked(path)?;
@@ -89,14 +92,17 @@ impl Worktrees {
         Ok(())
     }
 
-    pub fn verify_staged(
+    fn verify_staged(
         &self,
-        original: &Path,
-        staged: &Path,
+        location: CheckoutLocation<'_>,
         expected: Option<&RemovalRegistration>,
     ) -> Result<()> {
+        let CheckoutLocation {
+            original,
+            current: staged,
+        } = location;
         self.ensure_isolated(original, &[original, staged])?;
-        let current = self.checked_registration(original, staged)?;
+        let current = self.checked_registration(location)?;
         self.check_nested_worktrees(staged, current.as_ref())?;
         ensure!(
             current.as_ref() == expected,
@@ -104,16 +110,19 @@ impl Worktrees {
         );
         if let Some(registration) = current {
             registration.ensure_unlocked(original)?;
-            registration.require_checkout(original, staged)?;
+            registration.require_checkout(location)?;
         }
         Ok(())
     }
 
     fn checked_registration(
         &self,
-        original: &Path,
-        path: &Path,
+        location: CheckoutLocation<'_>,
     ) -> Result<Option<RemovalRegistration>> {
+        let CheckoutLocation {
+            original,
+            current: path,
+        } = location;
         if self.contains(original) {
             let metadata = match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == ErrorKind::NotFound => bail!(
@@ -132,7 +141,7 @@ impl Worktrees {
             let registration = RemovalRegistration::find_unique_backlink(self.common(), original)?;
             return Ok(Some(registration));
         }
-        super::registration::check_unlisted_destination(path, original, self.common())?;
+        super::registration::check_unlisted_destination(location, self.common())?;
         Ok(None)
     }
 }
@@ -284,7 +293,8 @@ impl Replacement<'_> {
                 locks.check_with(verify)?;
                 self.move_approved(|staged| {
                     locks.check_with(|latest| {
-                        latest.verify_staged(path, staged, self.existing.registration.as_ref())?;
+                        let location = CheckoutLocation { original: path, current: staged };
+                        latest.verify_staged(location, self.existing.registration.as_ref())?;
                         self.verify(staged)
                     })?;
                     crate::check_interrupted()?;
