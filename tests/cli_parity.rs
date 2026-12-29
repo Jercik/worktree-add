@@ -532,7 +532,7 @@ fn sigint_during_setup_exits_130_and_cleans_up_its_checkout_and_branch() {
 }
 
 #[test]
-fn a_linked_checkout_cannot_be_replaced_by_a_different_branch_with_the_same_directory_name() {
+fn a_branch_name_collision_cannot_replace_the_checkout_running_the_command() {
     let repo = Repo::new();
     repo.git(&[
         "worktree",
