@@ -473,12 +473,104 @@ enum FetchError {
     LocalFallbackForbidden(anyhow::Error),
 }
 
+enum Upstream {
+    Unmapped,
+    EmptyDestination,
+    Ref(String),
+}
+
+impl Upstream {
+    fn missing_mapping(self, root: &Path, branch: &str) -> anyhow::Error {
+        let problem = format!(
+            "remote.origin.fetch does not map {} to {}; cannot fetch and compare origin/{branch}",
+            local_ref(branch),
+            origin_ref(branch)
+        );
+        let gap = match self {
+            Self::EmptyDestination => MappingGap::EmptyDestination,
+            Self::Unmapped | Self::Ref(_) => match push_mirror(root) {
+                Ok(mirror) => MappingGap::Absent { mirror },
+                Err(error) => return error.context(problem),
+            },
+        };
+        anyhow::anyhow!("{problem}. {}", gap.advice(branch))
+    }
+}
+
+enum MappingGap {
+    EmptyDestination,
+    Absent { mirror: bool },
+}
+
+fn push_mirror(root: &Path) -> Result<bool> {
+    let Some(value) = optional(root, &["config", "--bool", "--get", "remote.origin.mirror"])?
+    else {
+        return Ok(false);
+    };
+    value
+        .parse()
+        .context("Cannot read remote.origin.mirror as a boolean")
+}
+
+impl MappingGap {
+    fn advice(self, branch: &str) -> String {
+        let expected = local_ref(branch);
+        let destination = origin_ref(branch);
+        let explicit_mapping = || format!("+{expected}:{destination}");
+        let warning = || {
+            format!(
+                "a later push to origin can publish {destination}. For a push mirror, add this mapping only if you intend to publish that ref."
+            )
+        };
+        match self {
+            Self::EmptyDestination => {
+                let mapping = explicit_mapping().replace('"', "\\\"");
+                format!(
+                    "If remote.origin.mirror is enabled, {} Run `git config --show-origin --get-all remote.origin.fetch` to find the first entry matching {expected} with an empty destination. In the file that defines it, put this line in the [remote \"origin\"] section before that entry so Git can resolve the upstream:\n    fetch = \"{mapping}\"",
+                    warning()
+                )
+            }
+            Self::Absent { mirror: true } => format!(
+                "remote.origin.mirror is enabled, so {} Replace <mapping> with {}. Quote the whole mapping so your shell passes it as one literal argument. Then run `git config --local --add remote.origin.fetch <mapping>`.",
+                warning(),
+                explicit_mapping()
+            ),
+            Self::Absent { mirror: false } => format!(
+                "To add the mapping, replace <branch> with {branch}. Quote the name so your shell passes it as one literal argument. Then run `git remote set-branches --add origin <branch>`."
+            ),
+        }
+    }
+}
+
+#[test]
+fn the_inserted_fetch_line_quotes_config_comments_and_embedded_quotes() {
+    let advice = MappingGap::EmptyDestination.advice("topic#1\"x");
+    assert_eq!(
+        advice.lines().last(),
+        Some(r#"    fetch = "+refs/heads/topic#1\"x:refs/remotes/origin/topic#1\"x""#)
+    );
+}
+
+#[test]
+fn a_failed_mirror_lookup_keeps_the_missing_mapping_and_the_cause() {
+    let directory = tempfile::tempdir().unwrap();
+    let error = Upstream::Unmapped.missing_mapping(&directory.path().join("missing"), "topic");
+    assert_eq!(
+        error.to_string(),
+        "remote.origin.fetch does not map refs/heads/topic to refs/remotes/origin/topic; cannot fetch and compare origin/topic"
+    );
+    assert_eq!(
+        error.chain().nth(1).unwrap().to_string(),
+        "Could not run git"
+    );
+}
+
 struct OriginFetch<'a> {
     root: &'a Path,
     branch: &'a str,
     sources: BTreeSet<FetchSource>,
     destination: String,
-    upstream: Option<String>,
+    upstream: Upstream,
 }
 
 impl<'a> OriginFetch<'a> {
@@ -511,7 +603,7 @@ impl<'a> OriginFetch<'a> {
             &["config", "--null", "--get-all", "remote.origin.fetch"],
         )?;
         let mut sources = BTreeSet::new();
-        let mut upstream = None;
+        let mut upstream = Upstream::Unmapped;
         for spec in specs.iter().flat_map(|value| value.split_terminator('\0')) {
             if let Some(excluded) = spec.strip_prefix('^') {
                 ensure!(
@@ -526,8 +618,12 @@ impl<'a> OriginFetch<'a> {
             };
             if let Some(part) = branch_match(source, &expected) {
                 let expanded = target.replacen('*', part, 1);
-                if upstream.is_none() && map_ref(source, &expected).is_some() {
-                    upstream = Some(expanded.clone());
+                if matches!(upstream, Upstream::Unmapped) && map_ref(source, &expected).is_some() {
+                    upstream = if expanded.is_empty() {
+                        Upstream::EmptyDestination
+                    } else {
+                        Upstream::Ref(expanded.clone())
+                    };
                 }
                 if target.is_empty() {
                     continue;
@@ -552,12 +648,12 @@ impl<'a> OriginFetch<'a> {
                 }
             }
         }
-        ensure!(
-            sources
-                .iter()
-                .any(|source| matches!(source, FetchSource::Requested(_))),
-            "remote.origin.fetch does not map {expected} to {destination}; cannot fetch and compare origin/{branch}. To add the mapping, run `git remote set-branches --add origin <branch>` with the branch name quoted as one literal argument for your shell in place of <branch>"
-        );
+        if !sources
+            .iter()
+            .any(|source| matches!(source, FetchSource::Requested(_)))
+        {
+            return Err(upstream.missing_mapping(root, branch));
+        }
         Ok(Self {
             root,
             branch,
@@ -570,16 +666,17 @@ impl<'a> OriginFetch<'a> {
     fn require_tracking(&self) -> Result<()> {
         let expected = local_ref(self.branch);
         let destination = &self.destination;
-        ensure!(
-            self.upstream.as_deref() != Some(""),
-            "remote.origin.fetch has an empty destination for {expected} before its tracking mapping. Move the tracking mapping first so Git can resolve the upstream."
-        );
-        ensure!(
-            self.upstream.as_ref() == Some(destination),
-            "Cannot set up tracking for '{}'. Use fully qualified names in remote.origin.fetch: {expected}:{destination}. A short source can break git push and a short destination can make git status report a missing upstream.",
-            self.branch
-        );
-        Ok(())
+        let qualify = "Keep any wildcard and use fully qualified names on both sides.";
+        match &self.upstream {
+            Upstream::Ref(name) if name == destination => Ok(()),
+            Upstream::EmptyDestination => bail!(
+                "remote.origin.fetch has an empty destination for {expected}. Move the tracking mapping before the first matching entry with an empty destination so Git can resolve the upstream. {qualify}"
+            ),
+            Upstream::Unmapped | Upstream::Ref(_) => bail!(
+                "Cannot set up tracking for '{}'. Edit the existing remote.origin.fetch mapping. {qualify} For this branch the mapping should expand to {expected}:{destination}. A short source can break git push and a short destination can make git status report a missing upstream.",
+                self.branch
+            ),
+        }
     }
 
     fn execute(&self, log: &crate::Logger) -> Result<String, FetchError> {

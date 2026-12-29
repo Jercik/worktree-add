@@ -804,11 +804,74 @@ fn a_supplemental_fetch_preserves_the_first_tracking_destination() {
     );
 }
 
-#[test]
-fn an_empty_destination_before_the_tracking_mapping_blocks_preview() {
+fn origin_with_empty_destination() -> Repo {
     let repo = Repo::new();
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
     repo.git(&["config", "remote.origin.fetch", "refs/heads/topic:"]);
+    repo
+}
+
+fn after_mirror_warning(diagnostics: &str) -> &str {
+    diagnostics
+        .split_once("a later push to origin can publish refs/remotes/origin/topic")
+        .unwrap_or_else(|| panic!("Missing mirror warning: {diagnostics}"))
+        .1
+}
+
+fn check_insertion_advice(repo: &Repo) {
+    let result = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        diagnostics.contains("If remote.origin.mirror is enabled"),
+        "{diagnostics}"
+    );
+    let advice = after_mirror_warning(&diagnostics);
+    assert!(
+        advice.contains("git config --show-origin --get-all remote.origin.fetch"),
+        "{diagnostics}"
+    );
+    assert!(
+        advice.contains("first entry matching refs/heads/topic with an empty destination"),
+        "{diagnostics}"
+    );
+    assert!(
+        advice.contains("In the file that defines it"),
+        "{diagnostics}"
+    );
+    assert!(
+        advice.contains("[remote \"origin\"] section before that entry"),
+        "{diagnostics}"
+    );
+    assert!(
+        advice
+            .lines()
+            .any(|line| line == r#"    fetch = "+refs/heads/topic:refs/remotes/origin/topic""#),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("--add"), "{diagnostics}");
+}
+
+#[test]
+fn missing_mapping_advice_places_the_tracking_ref_before_an_empty_destination() {
+    check_insertion_advice(&origin_with_empty_destination());
+}
+
+#[test]
+fn empty_fetch_destinations_on_a_push_mirror_still_warn_before_insertion() {
+    let repo = origin_with_empty_destination();
+    repo.git(&["config", "remote.origin.mirror", "true"]);
+    check_insertion_advice(&repo);
+}
+
+#[test]
+fn an_empty_destination_before_the_tracking_mapping_blocks_preview() {
+    let repo = origin_with_empty_destination();
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "refs/heads/topic:",
+    ]);
     repo.git(&[
         "config",
         "--add",
@@ -816,9 +879,22 @@ fn an_empty_destination_before_the_tracking_mapping_blocks_preview() {
         "+refs/heads/*:refs/remotes/origin/*",
     ]);
     let result = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    assert!(diagnostics.contains("empty destination"), "{diagnostics}");
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("empty destination"),
-        "{result:?}"
+        diagnostics.contains(
+            "Move the tracking mapping before the first matching entry with an empty destination"
+        ),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains("Keep any wildcard"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("fully qualified names on both sides"),
+        "{diagnostics}"
+    );
+    assert!(
+        !diagnostics.contains("refs/heads/topic:refs/remotes/origin/topic"),
+        "{diagnostics}"
     );
 }
 
@@ -978,6 +1054,30 @@ fn rollback_preserves_a_checkout_with_an_initialized_submodule() {
         repo.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
         "refs/heads/topic"
     );
+}
+
+#[test]
+fn a_push_mirror_needs_an_explicit_fetch_mapping() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["config", "--unset-all", "remote.origin.fetch"]);
+    repo.git(&["config", "remote.origin.mirror", "true"]);
+    let result = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    let mapping = "+refs/heads/topic:refs/remotes/origin/topic";
+    assert!(
+        diagnostics.contains("remote.origin.mirror is enabled, so"),
+        "{diagnostics}"
+    );
+    let advice = after_mirror_warning(&diagnostics);
+    assert!(advice.contains(mapping), "{diagnostics}");
+    assert!(
+        advice.contains("git config --local --add remote.origin.fetch <mapping>"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("set-branches --add"), "{diagnostics}");
+    repo.git(&["config", "--local", "--add", "remote.origin.fetch", mapping]);
+    repo.run(&["topic", "--dry-run"], 0);
 }
 
 #[test]
@@ -1270,9 +1370,12 @@ fn short_mappings_fetch_for_local_branches_but_cannot_create_broken_tracking() {
         repo.git(&["config", "remote.origin.fetch", spec]);
         for args in [&["topic", "--dry-run"], &["topic", "--no-setup"]] {
             let result = repo.run(args, 1);
+            let diagnostics = String::from_utf8_lossy(&result.stderr);
+            assert!(diagnostics.contains("fully qualified"), "{diagnostics}");
+            assert!(diagnostics.contains("Keep any wildcard"), "{diagnostics}");
             assert!(
-                String::from_utf8_lossy(&result.stderr).contains("fully qualified"),
-                "{result:?}"
+                diagnostics.contains("expand to refs/heads/topic:refs/remotes/origin/topic"),
+                "{diagnostics}"
             );
             assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
         }
