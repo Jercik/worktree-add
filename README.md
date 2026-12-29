@@ -98,7 +98,7 @@ A forced exit can leave the old destination or the new checkout in a hidden `.wo
 
 If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
 
-To recover from trash, move the saved directory to a separate location by hand. A system restore may target the temporary staging directory, which the tool normally removes. Don’t run Git in the saved directory: an old `.git` file can point to the new checkout’s index. Copy the files you need without `.git`. You may be unable to restore the destination or any trashed registration to its original location.
+To recover from trash, move the saved directory to a separate location by hand. The trash’s restore action may put it back at the temporary staging path, which the tool normally removes, not at the original destination. Don’t run Git in the saved directory: an old `.git` file can point to the new checkout’s index. Copy the files you need without `.git`. You may be unable to restore the destination or any trashed registration to its original location.
 
 ### Check for stale locks and unfinished cleanup
 
