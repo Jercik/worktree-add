@@ -258,8 +258,8 @@ impl Source {
         }
         let remote = match fetch.execute(log) {
             Ok(tip) => tip,
-            Err(FetchError::Missing(error)) => return Err(error),
-            Err(FetchError::Transport(error)) => {
+            Err(FetchError::LocalFallbackForbidden(error)) => return Err(error),
+            Err(FetchError::LocalFallbackAllowed(error)) => {
                 crate::check_interrupted()?;
                 if let Some(tip) = local {
                     log.warn(format!("Failed to fetch origin/{branch}: {error}. Using existing local branch (origin status unknown)."));
@@ -378,7 +378,8 @@ fn check_start(root: &Path, new_branch: &str, head: &Head, log: &Logger) -> Resu
                     OriginFetch::plan(root, branch)?
                         .execute(log)
                         .map_err(|error| match error {
-                            FetchError::Transport(error) | FetchError::Missing(error) => error,
+                            FetchError::LocalFallbackAllowed(error)
+                            | FetchError::LocalFallbackForbidden(error) => error,
                         })?;
             }
             let (ahead, behind) = counts(root, local, &remote)?;
@@ -468,8 +469,8 @@ fn remote_destination(name: &str) -> &str {
 }
 
 enum FetchError {
-    Transport(anyhow::Error),
-    Missing(anyhow::Error),
+    LocalFallbackAllowed(anyhow::Error),
+    LocalFallbackForbidden(anyhow::Error),
 }
 
 struct OriginFetch<'a> {
@@ -586,7 +587,8 @@ impl<'a> OriginFetch<'a> {
 
     fn execute(&self, log: &crate::Logger) -> Result<String, FetchError> {
         log.step(format!("Fetching origin/{} …", self.branch));
-        let before = ref_commit(self.root, &self.destination).map_err(FetchError::Missing)?;
+        let before =
+            ref_commit(self.root, &self.destination).map_err(FetchError::LocalFallbackForbidden)?;
         // Git can expand even refs/heads/topic to refs/heads/refs/heads/topic.
         // Fetch objects only. Never publish a tip on the strength of that match.
         super::network(
@@ -600,9 +602,9 @@ impl<'a> OriginFetch<'a> {
                 &local_ref(self.branch),
             ],
         )
-        .map_err(FetchError::Transport)?;
+        .map_err(FetchError::LocalFallbackAllowed)?;
         self.publish_verified_tip(before.as_deref())
-            .map_err(FetchError::Missing)
+            .map_err(FetchError::LocalFallbackForbidden)
     }
 
     fn publish_verified_tip(&self, before: Option<&str>) -> Result<String> {
