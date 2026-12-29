@@ -110,7 +110,7 @@ If `git worktree add` fails, including in a checkout hook, inspect `git worktree
 
 If a later step fails or you interrupt the run, the tool tries to move the new worktree into a private sibling directory for removal. It checks the directory, registration and checked-out branch before and after the move. If `worktree-add` detects initialized submodules, it stops before the move and leaves the checkout and its branch in place. If cleanup stops, inspect the reported paths and `git worktree list` before retrying. Another checkout may now occupy the original path. Remove only a checkout you can identify as this run’s, after saving work in it and its submodules.
 
-During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, gained commits or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
+During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, now points to a different commit or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
 
 ## Requirements
 

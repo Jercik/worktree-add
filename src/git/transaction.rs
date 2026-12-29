@@ -282,7 +282,9 @@ impl CreatedBranch<'_> {
             return Ok(());
         };
         if current != self.start {
-            log.warn(format!("Keeping branch '{branch}' because it no longer points at the commit this run created it at."));
+            log.warn(format!(
+                "Keeping branch '{branch}' because its tip differs from its starting commit."
+            ));
         } else {
             super::guarded_refs::Change::Delete { start: self.start }.apply(&plan.root, branch)?;
             log.warn(format!(
