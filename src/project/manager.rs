@@ -379,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_engines_wins_over_lockfiles_in_its_directory() -> Result<()> {
+    fn ordinary_detection_prefers_dev_engines_over_a_rush_marker() -> Result<()> {
         let root = tempdir()?;
         fs::write(
             root.path().join("package.json"),
