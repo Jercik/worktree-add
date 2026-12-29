@@ -504,10 +504,7 @@ impl<'a> OriginFetch<'a> {
 
     fn read(root: &'a Path, branch: &'a str) -> Result<Self> {
         let destination = origin_ref(branch);
-        ensure!(
-            optional(root, &["symbolic-ref", "--quiet", &destination])?.is_none(),
-            "Refusing symbolic fetch destination '{destination}'"
-        );
+        reject_symbolic_destination(root, &destination)?;
         let expected = local_ref(branch);
         let specs = optional(
             root,
@@ -616,11 +613,7 @@ impl<'a> OriginFetch<'a> {
             commit(self.root, &tip)?.as_ref() == Some(&tip),
             "Cannot verify commit {tip} for origin/{branch} after fetching. The branch may have changed; retry."
         );
-        ensure!(
-            optional(self.root, &["symbolic-ref", "--quiet", &self.destination])?.is_none(),
-            "Refusing symbolic fetch destination '{}'",
-            self.destination
-        );
+        reject_symbolic_destination(self.root, &self.destination)?;
         crate::check_interrupted()?;
         if before != Some(tip.as_str()) {
             super::interruptible_output(super::command(self.root).args([
@@ -642,6 +635,14 @@ impl<'a> OriginFetch<'a> {
         );
         Ok(tip)
     }
+}
+
+fn reject_symbolic_destination(root: &Path, destination: &str) -> Result<()> {
+    ensure!(
+        optional(root, &["symbolic-ref", "--quiet", destination])?.is_none(),
+        "Refusing symbolic fetch destination '{destination}'"
+    );
+    Ok(())
 }
 
 // Even a full source may expand to a doubled branch name if its exact ref is missing.
