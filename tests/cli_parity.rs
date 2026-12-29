@@ -890,7 +890,7 @@ fi"#
 }
 
 #[test]
-fn replacing_a_parent_preserves_its_registered_child() {
+fn refuses_to_replace_a_parent_and_preserves_its_registered_child() {
     let repo = Repo::new();
     let child = "../sample project-topic/child";
     repo.git(&["worktree", "add", "-b", "nested", child]);
