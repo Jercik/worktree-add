@@ -7,9 +7,9 @@ use super::{
     Registration, WorktreePlan, Worktrees, command, interruptible_output, local_ref,
     protected_git_output, ref_commit, source::Checkout,
 };
+use crate::check_interrupted;
 #[cfg(target_os = "macos")]
 use crate::files::tracked;
-use crate::{Logger, check_interrupted};
 
 struct CreatedBranch<'a> {
     start: &'a str,
@@ -61,20 +61,20 @@ impl WorktreePlan<'_> {
             created_branch: None,
             registration: None,
         };
-        let result = transaction.run(log, steps);
+        let result = transaction.run(steps);
         if result.is_err() {
-            transaction.roll_back(log);
+            transaction.roll_back();
         }
         result
     }
 }
 
 impl CheckoutTransaction<'_> {
-    fn run<'s>(&mut self, log: &Logger, steps: impl Iterator<Item = Step<'s>>) -> Result<()> {
-        self.prepare_branch(log)?;
+    fn run<'s>(&mut self, steps: impl Iterator<Item = Step<'s>>) -> Result<()> {
+        self.prepare_branch()?;
         check_interrupted()?;
         self.directory.verify_empty()?;
-        self.add_worktree(log)?;
+        self.add_worktree()?;
         let verify = || {
             self.verify_checkout(&self.plan.destination)?;
             if let Some(tracking) = self
@@ -90,9 +90,11 @@ impl CheckoutTransaction<'_> {
         run_steps(steps, verify)
     }
 
-    fn roll_back(mut self, log: &Logger) {
-        let dest = &self.plan.destination;
-        let branch = &self.plan.branch;
+    fn roll_back(mut self) {
+        let plan = self.plan;
+        let log = plan.log;
+        let dest = &plan.destination;
+        let branch = &plan.branch;
         log.warn(format!(
             "Cleaning up worktree at {dest:?} {}.",
             if crate::interrupted() {
@@ -101,7 +103,6 @@ impl CheckoutTransaction<'_> {
                 "due to failure"
             }
         ));
-        let plan = self.plan;
         let branch_created = self.created_branch.take();
         if let Err(error) = self.remove_reserved() {
             log.warn(format!(
@@ -109,13 +110,14 @@ impl CheckoutTransaction<'_> {
             ));
         }
         if let Some(created) = branch_created
-            && let Err(error) = created.delete_if_unchanged(plan, log)
+            && let Err(error) = created.delete_if_unchanged(plan)
         {
             log.warn(format!("Failed to clean up branch '{branch}': {error:#}"));
         }
     }
 
-    fn add_worktree(&mut self, log: &Logger) -> Result<()> {
+    fn add_worktree(&mut self) -> Result<()> {
+        let log = self.plan.log;
         let root = &self.plan.root;
         let dest = &self.plan.destination;
         let branch = self.plan.branch.as_str();
@@ -146,8 +148,9 @@ impl CheckoutTransaction<'_> {
         Ok(())
     }
 
-    fn prepare_branch(&mut self, log: &Logger) -> Result<()> {
+    fn prepare_branch(&mut self) -> Result<()> {
         let plan = self.plan;
+        let log = plan.log;
         let root = &plan.root;
         let branch = &plan.branch;
         let reference = local_ref(branch);
@@ -271,7 +274,8 @@ impl CheckoutTransaction<'_> {
     }
 }
 impl CreatedBranch<'_> {
-    fn delete_if_unchanged(&self, plan: &WorktreePlan, log: &Logger) -> Result<()> {
+    fn delete_if_unchanged(&self, plan: &WorktreePlan) -> Result<()> {
+        let log = plan.log;
         let branch = &plan.branch;
         let reference = local_ref(branch);
         let Some(current) = ref_commit(&plan.root, &reference)? else {
