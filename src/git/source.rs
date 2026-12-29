@@ -26,28 +26,34 @@ pub(super) enum Source {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Head {
-    pub reference: Option<SymbolicHead>,
-    pub start: Option<String>,
+pub(super) enum Head {
+    Attached {
+        reference: SymbolicHead,
+        start: String,
+    },
+    Detached(String),
+    Unborn(SymbolicHead),
 }
 
 impl Head {
-    fn read(root: &Path) -> Result<Self> {
-        let reference = SymbolicHead::read(root)?;
-        let start = ref_commit(root, "HEAD")?;
-        if start.is_none() {
-            ensure!(reference.is_some(), "Cannot resolve detached HEAD");
-            ensure!(
-                commit(root, "HEAD")?.is_none(),
-                "Cannot create an orphan branch: another reference resolves as HEAD. Rename that reference before retrying."
-            );
+    pub(super) fn read(root: &Path) -> Result<Self> {
+        match (SymbolicHead::read(root)?, ref_commit(root, "HEAD")?) {
+            (Some(reference), Some(start)) => Ok(Self::Attached { reference, start }),
+            (None, Some(start)) => Ok(Self::Detached(start)),
+            (Some(reference), None) => {
+                ensure!(
+                    commit(root, "HEAD")?.is_none(),
+                    "Cannot create an orphan branch: another reference resolves as HEAD. Rename that reference before retrying."
+                );
+                Ok(Self::Unborn(reference))
+            }
+            (None, None) => bail!("Cannot resolve detached HEAD"),
         }
-        Ok(Self { reference, start })
     }
 
     fn for_checkout(root: &Path) -> Result<Self> {
         let head = Self::read(root)?;
-        if head.start.is_none() {
+        if matches!(head, Self::Unborn(_)) {
             check_unborn(root)?;
         }
         Ok(head)
@@ -70,12 +76,11 @@ impl Expected<'_> {
         match self {
             Self::Local(name, tip) => (name.as_ref(), *tip),
             Self::Fetched(name, tip) => (name.as_ref(), Some(tip)),
-            Self::Head(head) => (
-                head.reference
-                    .as_ref()
-                    .map_or_else(|| std::ffi::OsStr::new("HEAD"), |name| name.0.as_os_str()),
-                head.start.as_deref(),
-            ),
+            Self::Head(Head::Attached { reference, start }) => {
+                (reference.0.as_os_str(), Some(start))
+            }
+            Self::Head(Head::Unborn(reference)) => (reference.0.as_os_str(), None),
+            Self::Head(Head::Detached(start)) => (std::ffi::OsStr::new("HEAD"), Some(start)),
         }
     }
 
@@ -98,7 +103,48 @@ impl Expected<'_> {
     }
 }
 
+pub(super) enum Checkout<'a> {
+    Local {
+        tip: &'a str,
+        fast_forward: Option<&'a str>,
+    },
+    FromCommit(&'a str),
+    Orphan,
+}
+
 impl Source {
+    pub(super) fn requires_commit(&self) -> bool {
+        match self.checkout() {
+            Checkout::Local { .. } | Checkout::FromCommit(_) => true,
+            Checkout::Orphan => false,
+        }
+    }
+
+    pub(super) fn checkout(&self) -> Checkout<'_> {
+        match self {
+            Self::Local { tip, fast_forward } => Checkout::Local {
+                tip,
+                fast_forward: fast_forward.as_deref(),
+            },
+            Self::Origin { tip: start, .. }
+            | Self::Head(Head::Attached { start, .. } | Head::Detached(start)) => {
+                Checkout::FromCommit(start)
+            }
+            Self::Head(Head::Unborn(_)) => Checkout::Orphan,
+        }
+    }
+
+    pub(super) fn checkout_description(&self, branch: &str) -> String {
+        match self {
+            Self::Local { .. } => format!("local branch {branch}"),
+            Self::Origin { .. } => format!("new branch {branch} tracking origin/{branch}"),
+            Self::Head(Head::Unborn(_)) => format!("new orphan branch {branch} with no commits"),
+            Self::Head(Head::Attached { .. } | Head::Detached(_)) => {
+                format!("new branch {branch} from HEAD")
+            }
+        }
+    }
+
     pub fn tracking_base(&self, root: &Path, branch: &str) -> Result<Option<TrackingBase<'_>>> {
         match self {
             Self::Local { .. } => Ok(None),
@@ -111,11 +157,8 @@ impl Source {
                 current.require_tracking()?;
                 Ok(Some(TrackingBase::Origin))
             }
-            Self::Head(head) => Ok(head
-                .reference
-                .as_ref()
-                .filter(|_| head.start.is_some())
-                .map(TrackingBase::Head)),
+            Self::Head(Head::Attached { reference, .. }) => Ok(Some(TrackingBase::Head(reference))),
+            Self::Head(Head::Detached(_) | Head::Unborn(_)) => Ok(None),
         }
     }
 
@@ -308,8 +351,12 @@ fn check_unborn(root: &Path) -> Result<()> {
 }
 
 fn check_start(root: &Path, new_branch: &str, head: &Head, log: &Logger) -> Result<()> {
-    let Some(head_ref) = &head.reference else {
-        return log.plan_detail("HEAD is detached; not checking whether it is behind origin.");
+    let (head_ref, local) = match head {
+        Head::Detached(_) => {
+            return log.plan_detail("HEAD is detached; not checking whether it is behind origin.");
+        }
+        Head::Attached { reference, start } => (reference, Some(start)),
+        Head::Unborn(reference) => (reference, None),
     };
     let branch = head_ref.local_branch()?;
     let Some(mut remote) = origin_head(root, branch)
@@ -317,23 +364,23 @@ fn check_start(root: &Path, new_branch: &str, head: &Head, log: &Logger) -> Resu
     else {
         return Ok(());
     };
-    let local = &head.start;
-    if local.as_deref() == Some(&remote) {
-        return Ok(());
-    }
-    if local.is_some() && commit(root, &remote)?.is_none() {
-        ensure!(
-            !log.dry_run,
-            "Cannot compare '{branch}' with origin/{branch} without fetching its commit. A dry run does not fetch.\nUpdate '{branch}' from origin/{branch}, then retry. To create '{new_branch}' from the current HEAD anyway, pass --allow-stale."
-        );
-        remote = OriginFetch::plan(root, branch)?
-            .execute(log)
-            .map_err(|error| match error {
-                FetchError::Transport(error) | FetchError::Missing(error) => error,
-            })?;
-    }
     let (state, remedy) = match local {
         Some(local) => {
+            if local == &remote {
+                return Ok(());
+            }
+            if commit(root, &remote)?.is_none() {
+                ensure!(
+                    !log.dry_run,
+                    "Cannot compare '{branch}' with origin/{branch} without fetching its commit. A dry run does not fetch.\nUpdate '{branch}' from origin/{branch}, then retry. To create '{new_branch}' from the current HEAD anyway, pass --allow-stale."
+                );
+                remote =
+                    OriginFetch::plan(root, branch)?
+                        .execute(log)
+                        .map_err(|error| match error {
+                            FetchError::Transport(error) | FetchError::Missing(error) => error,
+                        })?;
+            }
             let (ahead, behind) = counts(root, local, &remote)?;
             if behind == 0 {
                 return Ok(());

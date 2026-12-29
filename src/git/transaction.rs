@@ -4,8 +4,8 @@ use std::path::Path;
 
 use super::config::TrackingChange;
 use super::{
-    Registration, Source, WorktreePlan, Worktrees, command, interruptible_output, local_ref,
-    protected_git_output, ref_commit,
+    Registration, WorktreePlan, Worktrees, command, interruptible_output, local_ref,
+    protected_git_output, ref_commit, source::Checkout,
 };
 #[cfg(target_os = "macos")]
 use crate::files::tracked;
@@ -14,12 +14,6 @@ use crate::{Logger, check_interrupted};
 struct CreatedBranch<'a> {
     start: &'a str,
     tracking: Option<TrackingChange<'a>>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Checkout {
-    Existing,
-    Unborn,
 }
 
 use crate::Step;
@@ -51,16 +45,7 @@ impl WorktreePlan<'_> {
         let dest = &self.destination;
         check_interrupted()?;
         if log.dry_run {
-            let source = match self.source {
-                Source::Local { .. } => format!("local branch {branch}"),
-                Source::Origin { .. } => {
-                    format!("new branch {branch} tracking origin/{branch}")
-                }
-                Source::Head(ref head) if head.start.is_none() => {
-                    format!("new orphan branch {branch} with no commits")
-                }
-                Source::Head(_) => format!("new branch {branch} from HEAD"),
-            };
+            let source = self.source.checkout_description(branch);
             log.preview(format!("Checkout: {source}. Destination: {dest:?}"))?;
             return run_steps(steps, || Ok(()));
         }
@@ -86,10 +71,10 @@ impl WorktreePlan<'_> {
 
 impl CheckoutTransaction<'_> {
     fn run<'s>(&mut self, log: &Logger, steps: impl Iterator<Item = Step<'s>>) -> Result<()> {
-        let checkout = self.prepare_branch(log)?;
+        self.prepare_branch(log)?;
         check_interrupted()?;
         self.directory.verify_empty()?;
-        self.add_worktree(log, checkout)?;
+        self.add_worktree(log)?;
         let verify = || {
             self.verify_checkout(&self.plan.destination)?;
             if let Some(tracking) = self
@@ -130,24 +115,23 @@ impl CheckoutTransaction<'_> {
         }
     }
 
-    fn add_worktree(&mut self, log: &Logger, checkout: Checkout) -> Result<()> {
+    fn add_worktree(&mut self, log: &Logger) -> Result<()> {
         let root = &self.plan.root;
         let dest = &self.plan.destination;
         let branch = self.plan.branch.as_str();
         let mut add = command(root);
         add.args(["worktree", "add"]);
+        let requires_commit = self.plan.source.requires_commit();
         #[cfg(target_os = "macos")]
-        let seeding = if checkout == Checkout::Existing {
+        let seeding = if requires_commit {
             tracked::prepare(&mut add, root)
         } else {
             None
         };
-        if checkout == Checkout::Unborn {
-            add.args(["--orphan", "-b", branch]);
-        }
-        add.arg("--").arg(dest);
-        if checkout == Checkout::Existing {
-            add.arg(branch);
+        if requires_commit {
+            add.arg("--").arg(dest).arg(branch);
+        } else {
+            add.args(["--orphan", "-b", branch, "--"]).arg(dest);
         }
         log.step(format!("git {}", super::arguments(&add)));
         interruptible_output(&mut add)?;
@@ -162,14 +146,14 @@ impl CheckoutTransaction<'_> {
         Ok(())
     }
 
-    fn prepare_branch(&mut self, log: &Logger) -> Result<Checkout> {
+    fn prepare_branch(&mut self, log: &Logger) -> Result<()> {
         let plan = self.plan;
         let root = &plan.root;
         let branch = &plan.branch;
         let reference = local_ref(branch);
         plan.source.verify_start(root, branch)?;
-        let start = match &plan.source {
-            Source::Local {
+        let start = match plan.source.checkout() {
+            Checkout::Local {
                 tip: from,
                 fast_forward,
             } => {
@@ -183,19 +167,13 @@ impl CheckoutTransaction<'_> {
                         .with_context(|| format!("Failed to fast-forward '{branch}' to origin/{branch}. If '{branch}' changed while worktree-add was running, re-run it."))?;
                 }
                 ensure!(
-                    ref_commit(root, &reference)?.as_ref()
-                        == Some(fast_forward.as_ref().unwrap_or(from)),
+                    ref_commit(root, &reference)?.as_deref() == Some(fast_forward.unwrap_or(from)),
                     "The existing local branch changed before checkout"
                 );
-                return Ok(Checkout::Existing);
+                return Ok(());
             }
-            Source::Origin { tip, .. } => tip.as_str(),
-            Source::Head(head) => {
-                let Some(start) = head.start.as_deref() else {
-                    return Ok(Checkout::Unborn);
-                };
-                start
-            }
+            Checkout::FromCommit(start) => start,
+            Checkout::Orphan => return Ok(()),
         };
         plan.check_tracking_unchanged()?;
         let args = ["branch", "--no-track", "--", branch, start];
@@ -221,7 +199,7 @@ impl CheckoutTransaction<'_> {
             ref_commit(root, &reference)?.as_deref() == Some(start),
             "Branch '{branch}' no longer matches the planned start point; refusing checkout"
         );
-        Ok(Checkout::Existing)
+        Ok(())
     }
 
     fn checkout_registration(&self, dest: &Path) -> Result<(Worktrees, Registration)> {
@@ -236,7 +214,7 @@ impl CheckoutTransaction<'_> {
             self.plan.branch,
             dest.display()
         );
-        if !matches!(&self.plan.source, Source::Head(head) if head.start.is_none()) {
+        if self.plan.source.requires_commit() {
             ensure!(
                 ref_commit(&self.plan.root, &local_ref(&self.plan.branch))?.is_some(),
                 "Branch '{}' no longer points to a commit; leaving the checkout at '{}' untouched",

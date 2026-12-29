@@ -320,10 +320,7 @@ fn dangling_symbolic_refs_can_block_both_sides_of_a_namespace() {
         ],
     )
     .unwrap();
-    let source = Source::Head(super::source::Head {
-        reference: super::SymbolicHead::read(root).unwrap(),
-        start: None,
-    });
+    let source = Source::Head(super::source::Head::read(root).unwrap());
     let reserve = |branch| with_locks(root, branch, &source, |_| Ok(()));
     reserve("unrelated").unwrap();
     for branch in ["topic", "base/child"] {
@@ -347,11 +344,8 @@ fn reservations_lock_unborn_symbolic_and_detached_heads() {
         ],
     )
     .unwrap();
-    let check = |start| {
-        let source = Source::Head(super::source::Head {
-            reference: super::SymbolicHead::read(&root).unwrap(),
-            start,
-        });
+    let check = || {
+        let source = Source::Head(super::source::Head::read(&root).unwrap());
         with_locks(&root, "topic", &source, |_| {
             assert!(root.join(".git/HEAD.lock").is_file());
             assert!(root.join(".git/index.lock").is_file());
@@ -360,7 +354,7 @@ fn reservations_lock_unborn_symbolic_and_detached_heads() {
         .unwrap();
         assert!(!root.join(".git/HEAD.lock").exists());
     };
-    check(None);
+    check();
     super::run(
         &root,
         &[
@@ -377,10 +371,9 @@ fn reservations_lock_unborn_symbolic_and_detached_heads() {
         ],
     )
     .unwrap();
-    let start = super::run(&root, &["rev-parse", "HEAD"]).unwrap();
-    check(Some(start.clone()));
+    check();
     super::run(&root, &["checkout", "--detach"]).unwrap();
-    check(Some(start));
+    check();
 }
 
 #[test]
