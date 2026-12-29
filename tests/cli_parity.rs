@@ -1525,20 +1525,14 @@ fi"#,
 
 #[cfg(target_os = "linux")]
 fn on_topic_tip_verification(repo: &Repo, action: &str) {
-    executable(
-        repo,
-        "git",
-        &format!(
-            r#"
-PATH=${{PATH#*:}}
+    repo.intercept_git(&format!(
+        r#"
 if [ "$1" = ls-remote ]; then touch "$HOME/queried"; fi
 if [ "$*" = "show-ref --verify --hash -- refs/heads/topic" ] && [ -f "$HOME/queried" ]; then
     {action}
 fi
-exec git "$@"
 "#
-        ),
-    );
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -1747,15 +1741,13 @@ fn failed_reservation_abort_after_trash_still_saves_the_registration() {
         "--absolute-git-dir",
     ]));
     let index = fs::read(admin.join("index")).unwrap();
-    executable(
-        &repo,
-        "git",
-        r#"PATH=${PATH#*:}
+    repo.intercept_git(
+        r#"
 if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: reserve' ]; then
     git "$@"
     exit 1
 fi
-exec git "$@""#,
+"#,
     );
     let output = repo.run(&["topic", "--offline", "--yes"], 1);
     assert!(

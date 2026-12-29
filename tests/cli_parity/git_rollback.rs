@@ -879,21 +879,15 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    super::executable(
-        &repo,
-        "git",
-        &format!(
-            r#"
-PATH=${{PATH#*:}}
+    repo.intercept_git(&format!(
+        r#"
 if [ "$1" = branch ] && [ "${{2:-}}" = --no-track ] && [ "{phase}" = create ]; then
     export STOP_CLI=$PPID
 elif [ "$1" = update-ref ] && [ "${{3:-}}" = 'worktree-add: rollback' ] && [ "{phase}" = rollback ]; then
     export STOP_CLI=$PPID
 fi
-exec git "$@"
 "#
-        ),
-    );
+    ));
     let output = repo.run(&["topic", "--no-copy"], expected);
     assert!(
         !repo.sandbox.path().join("timed-out").exists(),
