@@ -80,7 +80,7 @@ Running `worktree-add <branch>` from inside a repo:
    - The installed CLI’s help command succeeds and lists `typegen`.
 10. Tries to open the new worktree only on request. See [App control](#app-control).
 
-## Failures and interruptions
+## Terminal control, interruptions and failure recovery
 
 To block concurrent branch switches, `worktree-add` locks the index and `HEAD` of existing worktrees during fast-forward, branch cleanup and the move of an existing destination to trash. If another Git operation holds a lock, let it finish before retrying.
 
