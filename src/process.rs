@@ -215,7 +215,7 @@ impl InterruptPolicy {
     }
 }
 
-// Mask only on the writer, never across spawn: a foreground hook must inherit normal job control.
+// Never block SIGTTOU across spawn: a foreground hook must inherit normal job control.
 fn during_handoff(action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     #[cfg(unix)]
     use nix::sys::signal::{SigSet, SigmaskHow, Signal};
@@ -603,13 +603,9 @@ impl Foreground {
     }
 
     fn restore(&self) -> io::Result<()> {
-        use nix::sys::signal::{SigSet, SigmaskHow, Signal};
         use nix::unistd::{getpgrp, tcsetpgrp};
         if let Some(tty) = &self.tty {
-            let mask = SigSet::from(Signal::SIGTTOU).thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
-            let restored = tcsetpgrp(tty, getpgrp());
-            mask.thread_set_mask()?;
-            restored?;
+            during_handoff(|| tcsetpgrp(tty, getpgrp()).map_err(io::Error::from))?;
         }
         Ok(())
     }
