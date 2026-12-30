@@ -323,9 +323,8 @@ fn dangling_symbolic_refs_can_block_both_sides_of_a_namespace() {
     let source = Source::Head(super::source::Head::read(root).unwrap());
     let reserve = |branch| with_locks(root, branch, &source, |_| Ok(()));
     reserve("unrelated").unwrap();
-    for branch in ["topic", "base/child"] {
-        assert!(reserve(branch).is_err());
-    }
+    assert!(reserve("topic").is_err());
+    assert!(reserve("base/child").is_err());
 }
 
 #[test]
