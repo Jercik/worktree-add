@@ -989,7 +989,7 @@ fn refuses_to_replace_a_parent_and_preserves_its_registered_child() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn an_offline_start_does_not_require_a_utf8_branch_name() {
+fn offline_creation_from_a_non_utf8_current_branch_uses_its_tip() {
     use std::os::unix::ffi::OsStrExt;
     let repo = Repo::new();
     repo.git(&["remote", "remove", "origin"]);
