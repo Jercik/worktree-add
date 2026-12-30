@@ -1823,24 +1823,28 @@ fn termination_while_holding_checkout_locks_releases_them() {
     repo.git(&["worktree", "add", "-b", "other", "../other"]);
     repo.git(&["commit", "--allow-empty", "-m", "next"]);
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
-    repo.intercept_git(
-        r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/worktrees/other/index.lock ]; then
+    let locks = [
+        ".git/index.lock",
+        ".git/HEAD.lock",
+        ".git/worktrees/other/index.lock",
+        ".git/worktrees/other/HEAD.lock",
+    ];
+    let all_held = locks.map(|path| format!("[ -f '{path}' ]")).join(" && ");
+    repo.intercept_git(&format!(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ] && {all_held}; then
     kill -TERM "$PPID"
 fi"#,
-    );
+    ));
     let output = repo.run(&["topic", "--no-copy", "--no-setup"], 143);
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("SIGTERM"),
         "{output:?}"
     );
-    for admin in [".git", ".git/worktrees/other"] {
-        for name in ["index.lock", "HEAD.lock"] {
-            assert!(
-                !repo.checkout.join(admin).join(name).exists(),
-                "{admin}/{name}"
-            );
-        }
-    }
+    let surviving: Vec<_> = locks
+        .into_iter()
+        .filter(|path| repo.checkout.join(path).try_exists().unwrap())
+        .collect();
+    assert_eq!(surviving, Vec::<&str>::new());
     assert_eq!(
         repo.git(&["rev-parse", "topic"]),
         repo.git(&["rev-parse", "HEAD^"])
