@@ -1,4 +1,4 @@
-use super::replacement::OwnedDirectory;
+use super::destination_dir::OwnedDirectory;
 use anyhow::{Context, Result, ensure};
 use std::path::Path;
 

@@ -1,5 +1,6 @@
 mod availability;
 mod config;
+mod destination_dir;
 mod discovery;
 mod guarded_refs;
 mod identity;
