@@ -255,7 +255,8 @@ fn creates_a_sibling_from_a_subdirectory_and_keeps_source_edits_out_of_tracked_f
     let repeated = repo.run(&["refs/heads/origin/topic"], 1);
     let advice = String::from_utf8_lossy(&repeated.stderr);
     assert!(
-        advice.contains("already checked out")
+        advice.contains("Branch 'origin/topic' is already checked out in: ")
+            && advice.contains("sample project-origin-topic\nOpen that worktree instead")
             && advice.contains("git worktree prune --dry-run --verbose")
             && advice.contains("the preview includes this registration and every listed registration is safe to discard")
             && advice.contains("open or remove it at its new location. Repair alone does not free the branch"),
@@ -1607,7 +1608,7 @@ fn a_branch_in_the_main_worktree_does_not_direct_switches_to_the_metadata_parent
     expect_status(&output, 1);
     let advice = String::from_utf8_lossy(&output.stderr);
     assert!(
-        advice.contains("Branch 'main' is already checked out in the main worktree")
+        advice.contains("Branch 'main' is already checked out in the main worktree.\nOpen the main worktree or switch to another branch")
             && !advice.contains("metadata-parent"),
         "{advice}"
     );

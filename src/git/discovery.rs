@@ -151,11 +151,11 @@ impl Worktrees {
         if let Some(path) = self.checked_out(branch) {
             if Some(path) == self.listed_main() {
                 bail!(
-                    "Branch '{branch}' is already checked out in the main worktree.\nYou cannot add another worktree for the same branch. Open the main worktree or switch to another branch there before retrying."
+                    "Branch '{branch}' is already checked out in the main worktree.\nOpen the main worktree or switch to another branch there before retrying."
                 );
             }
             let conflict = format!(
-                "Branch '{branch}' is already checked out in: {}\nYou cannot add another worktree for the same branch.",
+                "Branch '{branch}' is already checked out in: {}",
                 path.display()
             );
             bail!(
