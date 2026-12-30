@@ -47,6 +47,17 @@ impl Repo {
         );
     }
 
+    #[cfg(unix)]
+    fn intercept_rollback(&self, on_delete: &str, other_commands: &str) {
+        self.intercept_git(&format!(
+            r#"if [ "$1" = update-ref ] && [ "${{3:-}}" = 'worktree-add: rollback' ]; then
+    {on_delete}
+    exec git "$@"
+fi
+{other_commands}"#
+        ));
+    }
+
     fn command(&self, name: &str) -> Command {
         let bin = self.sandbox.path().join("bin");
         let system_path = env::var_os("PATH").unwrap();
@@ -502,11 +513,7 @@ exit 1"#,
     );
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
     repo.git(&["config", "branch.topic.remote", "previous"]);
-    repo.intercept_git(
-        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: rollback' ]; then
-    printf 'rollback diagnostic\n' >&2
-fi"#,
-    );
+    repo.intercept_rollback(r"printf 'rollback diagnostic\n' >&2", "");
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     let output = repo.cli().arg("topic").stderr(writer).output().unwrap();

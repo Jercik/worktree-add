@@ -620,16 +620,25 @@ fn branch_aliases_block_changes_when_git_ignores_case() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("conflicts with existing local ref"));
 }
 
-#[test]
-fn switching_to_a_branch_during_prepared_rollback_keeps_it() {
+fn rollback_switch_fixture(subsequent_git: &str) -> Repo {
     let repo = Repo::new();
     repo.git(&["worktree", "add", "-b", "other", "../other"]);
     repo.npm("exit 7");
-    repo.intercept_git(
-        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: rollback' ]; then
-    touch "$HOME/rolling-back"
-fi
-if [ "$1" = for-each-ref ] && [ -f "$HOME/rolling-back" ]; then
+    repo.intercept_rollback(
+        r#"touch "$HOME/rolling-back""#,
+        &format!(
+            r#"if [ -f "$HOME/rolling-back" ]; then
+{subsequent_git}
+fi"#
+        ),
+    );
+    repo
+}
+
+#[test]
+fn switching_to_a_branch_during_prepared_rollback_keeps_it() {
+    let repo = rollback_switch_fixture(
+        r#"if [ "$1" = for-each-ref ]; then
     git -C ../other switch --quiet topic
 fi"#,
     );
@@ -665,14 +674,8 @@ fn an_unborn_parent_branch_reserves_its_namespace() {
 
 #[test]
 fn a_concurrent_switch_after_the_final_listing_cannot_claim_a_rollback() {
-    let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "other", "../other"]);
-    repo.npm("exit 7");
-    repo.intercept_git(
-        r#"if [ "$1" = update-ref ] && [ "${3:-}" = 'worktree-add: rollback' ]; then
-    touch "$HOME/rolling-back"
-fi
-if [ "$1" = worktree ] && [ "$2" = list ] && [ -f "$HOME/rolling-back" ]; then
+    let repo = rollback_switch_fixture(
+        r#"if [ "$1" = worktree ] && [ "$2" = list ]; then
     git "$@"
     if git -C ../other switch --quiet topic; then
         echo switched > "$HOME/outcome"
@@ -932,9 +935,6 @@ fn a_rebase_reserves_only_the_full_branch_name() {
 
 fn interrupted_ref_hook(phase: &str, body: &str, expected: i32) -> (Repo, std::process::Output) {
     let repo = Repo::new();
-    if phase == "rollback" {
-        repo.npm(r#"kill -INT "$PPID""#);
-    }
     let hook = repo.checkout.join(".git/hooks/reference-transaction");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
     fs::write(
@@ -955,15 +955,17 @@ exit 0
     )
     .unwrap();
     fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    repo.intercept_git(&format!(
-        r#"
-if [ "$1" = branch ] && [ "${{2:-}}" = --no-track ] && [ "{phase}" = create ]; then
+    if phase == "rollback" {
+        repo.npm(r#"kill -INT "$PPID""#);
+        repo.intercept_rollback("export STOP_CLI=$PPID", "");
+    } else {
+        assert_eq!(phase, "create");
+        repo.intercept_git(
+            r#"if [ "$1" = branch ] && [ "${2:-}" = --no-track ]; then
     export STOP_CLI=$PPID
-elif [ "$1" = update-ref ] && [ "${{3:-}}" = 'worktree-add: rollback' ] && [ "{phase}" = rollback ]; then
-    export STOP_CLI=$PPID
-fi
-"#
-    ));
+fi"#,
+        );
+    }
     let output = repo.run(&["topic", "--no-copy"], expected);
     assert!(
         !repo.sandbox.path().join("timed-out").exists(),
