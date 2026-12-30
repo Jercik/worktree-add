@@ -165,48 +165,53 @@ For the first feature branch by name that isn’t checked out, use `--sort=refna
 
 ## App control
 
-After creating the worktree, the tool can open it in one or more apps. Nothing is opened by default.
-App names can launch programs on your machine, so use only values you trust. The tool trims surrounding whitespace except U+0085 (NEXT LINE). It also trims U+FEFF at the edges. It skips names that still contain control characters.
-Arguments are not parsed: values like `code -w` are treated as part of the app name and will likely fail.
+By default, the tool creates the worktree without opening it. Use only app names you trust. Each name can launch a program.
+
+- On macOS, use an application name such as `Visual Studio Code` or an `.app` path. Opening a worktree requires `open` on your `PATH`. The tool uses `open -a` for named apps.
+- On Linux, use an executable name or path. Using the default handler without a configured app requires `xdg-open` on your `PATH`.
+- On Windows, opening a worktree requires `powershell.exe`. Use an executable name or path. A document path can open the document in its associated program instead.
+
+Choose a graphical app. The tool starts apps detached from the terminal, so terminal editors such as Vim are not supported. Pass a name without arguments: the tool treats `code -w` as one name.
 
 To preview, put `--dry-run` before `--app`. In `--app --dry-run`, the tool treats `--dry-run` as the app name and runs normally.
 
-1. `--app <name>` flag (repeatable): `worktree-add feature/foo --app ghostty --app code`
-2. `-o, --open`: `worktree-add feature/foo --open`
-3. `WORKTREE_ADD_APP` env var (comma-separated): the app list used by `--open`
+Choose one command to create and open the worktree for `feature/foo`:
 
-If any `--app` names remain after trimming, the tool uses only those names. For example, a name containing U+0085 takes priority but is skipped without falling back to the environment.
+- **Choose apps for this run.** Repeat `--app <name>` for each app. For example, on Linux: `worktree-add feature/foo --app ghostty --app code`.
+- **Use your defaults.** The shell functions below override any exported app list. If you use one, edit its list. Otherwise, you can first export `WORKTREE_ADD_APP` as a comma-separated list of app names. Run `worktree-add feature/foo --open` (or use `-o`).
+
+The tool trims spaces, tabs and other Unicode whitespace from both ends of each name. It also trims U+FEFF but keeps U+0085 (NEXT LINE), a control character. If any `--app` names remain after trimming, the tool uses only those names. It skips names that still contain control characters without falling back to `WORKTREE_ADD_APP` or the OS default handler.
 
 If no names remain, a literal `--app ""` suppresses `--open`. Nonempty values that trim to an empty string, such as `--app "   "`, do not suppress it.
 
-Otherwise, `--open` uses the names in `WORKTREE_ADD_APP` or opens the destination with the OS default handler if that list is empty. Setting `WORKTREE_ADD_APP` alone does not open anything.
+If no names remain and you didn’t pass a literal `--app ""`, `--open` uses the names in `WORKTREE_ADD_APP`. If that list is empty, the OS default handler opens the destination. Setting `WORKTREE_ADD_APP` alone does not open anything.
 
-If the tool cannot launch an app, it warns and keeps the worktree.
+Launch failures leave the worktree in place. The tool warns if it cannot start the launcher or app. On Linux, it does not wait for the executable or `xdg-open` to finish. If either starts but then fails, you won’t see a warning from `worktree-add`.
 
-Platform note: on macOS the app value is passed to `open -a`, so use an application name like `Visual Studio Code` (or an `.app` path). On Linux, use an executable name or path. On Windows, PowerShell passes the value to `Start-Process` as `-FilePath`, which can also open an associated file.
+To set defaults, replace `ghostty,code` inside the single quotes in the function for your shell. Keep the quotes so names with spaces stay together, for example `WORKTREE_ADD_APP='Visual Studio Code'` on macOS.
 
-Terminal-based editors (vim/nvim/nano) are not supported via `--app` — apps are launched detached from the current terminal.
-
-Tip: set default apps for `--open` in your shell profile, then pass `-o` when you want them. In bash or zsh:
+For Bash or zsh:
 
 ```bash
-worktree-add() { WORKTREE_ADD_APP=ghostty,code command worktree-add "$@"; }
+worktree-add() { WORKTREE_ADD_APP='ghostty,code' command worktree-add "$@"; }
 # worktree-add feature/foo     # create only
 # worktree-add feature/foo -o  # create and open in Ghostty + VS Code
 ```
 
-Add it to your shell profile:
+Put the function in the startup file your interactive shell reads:
 
-- zsh: `~/.zshrc` or `~/.zprofile`
-- bash: `~/.bashrc` or `~/.bash_profile`
+- For zsh, use `~/.zshrc`.
+- For non-login Bash, use `~/.bashrc`. For login Bash, make sure your login profile (for example, `~/.bash_profile`) sources `~/.bashrc`.
 
-In fish, that syntax is a parse error. Add this function to `~/.config/fish/config.fish` instead:
+For fish, add this function to `~/.config/fish/config.fish` instead:
 
 ```fish
 function worktree-add
-    env WORKTREE_ADD_APP=ghostty,code worktree-add $argv
+    env WORKTREE_ADD_APP='ghostty,code' worktree-add $argv
 end
 ```
+
+Start a new shell to load the function.
 
 ## After a stable release
 
