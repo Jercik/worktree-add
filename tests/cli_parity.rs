@@ -1633,35 +1633,13 @@ fn separate_metadata_still_allows_rollback_of_a_newly_reserved_directory() {
 #[cfg(unix)]
 #[test]
 fn an_interrupt_stops_a_prepared_hook_before_the_branch_moves() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = Repo::new();
     repo.git(&["branch", "topic"]);
     repo.git(&["commit", "--allow-empty", "-m", "next"]);
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
-    let hook = repo.checkout.join(".git/hooks/reference-transaction");
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(
-        &hook,
-        r#"#!/bin/bash
-if [[ $1 = prepared && -n ${STOP_CLI:-} ]]; then
-    trap 'touch "$HOME/hook-stopped"; exit 1' TERM
-    exec 3<>"$HOME/hook-gate"
-    kill -INT "$STOP_CLI"
-    read -t 10 -r _ <&3
-    exit 1
-fi
-exit 0
-"#,
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
-    expect_status(
-        &repo
-            .command("mkfifo")
-            .arg(repo.sandbox.path().join("hook-gate"))
-            .output()
-            .unwrap(),
-        0,
+    repo.install_interrupt_hook(
+        r#"trap ': > "$HOME/hook-stopped"; exit 1' TERM
+    kill -INT "$STOP_CLI""#,
     );
     repo.intercept_git(
         r#"if [ "$1" = update-ref ]; then
@@ -1669,6 +1647,10 @@ exit 0
 fi"#,
     );
     let output = repo.run(&["topic", "--no-copy", "--no-setup"], 130);
+    assert!(
+        !repo.sandbox.path().join("timed-out").exists(),
+        "{output:?}"
+    );
     assert!(
         repo.sandbox.path().join("hook-stopped").exists(),
         "{output:?}"

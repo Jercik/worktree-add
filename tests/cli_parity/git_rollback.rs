@@ -933,14 +933,14 @@ fn a_rebase_reserves_only_the_full_branch_name() {
     repo.run(&["refs/heads/refs/heads/topic", "--dry-run"], 0);
 }
 
-fn interrupted_ref_hook(phase: &str, body: &str, expected: i32) -> (Repo, std::process::Output) {
-    let repo = Repo::new();
-    let hook = repo.checkout.join(".git/hooks/reference-transaction");
-    fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(
-        &hook,
-        format!(
-            r#"#!/bin/bash
+impl Repo {
+    pub(super) fn install_interrupt_hook(&self, body: &str) {
+        let hook = self.checkout.join(".git/hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            format!(
+                r#"#!/bin/bash
 if [[ $1 = prepared && -n ${{STOP_CLI:-}} ]]; then
     sleep 10 &
     timer=$!
@@ -951,10 +951,16 @@ if [[ $1 = prepared && -n ${{STOP_CLI:-}} ]]; then
 fi
 exit 0
 "#
-        ),
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn interrupted_ref_hook(phase: &str, body: &str, expected: i32) -> (Repo, std::process::Output) {
+    let repo = Repo::new();
+    repo.install_interrupt_hook(body);
     if phase == "rollback" {
         repo.npm(r#"kill -INT "$PPID""#);
         repo.intercept_rollback("export STOP_CLI=$PPID", "");

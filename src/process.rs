@@ -1,8 +1,15 @@
-use std::collections::BTreeMap;
+mod interrupt;
+#[cfg(all(unix, test))]
+use interrupt::run_in_signal_subprocess;
+pub use interrupt::{
+    InterruptPolicy, check_interrupted, install_handler, interrupted, interruption,
+    report_interrupted,
+};
+use interrupt::{InterruptRegistration, during_handoff, interrupt_error, report_during_handoff};
+
 use std::io::{self, Read};
 use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use crate::failure::join_results;
@@ -15,281 +22,6 @@ fn child_result<T>(
     status: io::Result<ExitStatus>,
 ) -> anyhow::Result<(T, ExitStatus)> {
     join_results(work, status, "Could not wait for child process")
-}
-
-static INTERRUPT_SIGNAL: AtomicUsize = AtomicUsize::new(0);
-type Cancel = Box<dyn FnMut() + Send>;
-struct Handler {
-    cancel: Mutex<Option<Cancel>>,
-}
-impl Handler {
-    fn dispatch(&self) {
-        let mut slot = self.cancel.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(cancel) = slot.as_mut() {
-            cancel();
-        }
-    }
-    fn disarm(&self) {
-        let mut slot = self.cancel.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = None;
-    }
-}
-struct Interrupts {
-    handled: u8,
-    next_id: usize,
-    pending: BTreeMap<usize, Arc<Handler>>,
-}
-static ON_INTERRUPT: Mutex<Interrupts> = Mutex::new(Interrupts {
-    handled: 0,
-    next_id: 0,
-    pending: BTreeMap::new(),
-});
-
-fn on_interrupt() -> MutexGuard<'static, Interrupts> {
-    ON_INTERRUPT.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn cancel_active_wait() {
-    let mut state = on_interrupt();
-    // A protected transaction gets one signal for cleanup, then TERM and KILL.
-    // Even KILL cannot close a pipe inherited by a child outside that group.
-    if state.handled >= 3 || (state.pending.is_empty() && state.handled != 0) {
-        #[cfg(unix)]
-        if let Some((_, code)) = interruption() {
-            signal_hook::low_level::exit(code.into());
-        }
-    }
-    state.handled = state.handled.saturating_add(1);
-    let pending: Vec<_> = state.pending.values().cloned().collect();
-    drop(state);
-    let Some((first, others)) = pending.split_first() else {
-        return;
-    };
-    thread::scope(|scope| {
-        for handler in others {
-            if let Err(error) = thread::Builder::new().spawn_scoped(scope, || handler.dispatch()) {
-                report_during_handoff(format_args!(
-                    "Cannot dispatch child cancellation concurrently: {error}"
-                ));
-                handler.dispatch();
-            }
-        }
-        first.dispatch();
-    });
-}
-
-#[cfg(unix)]
-pub fn install_handler() -> anyhow::Result<()> {
-    use signal_hook::{
-        consts::{SIGINT, SIGTERM},
-        flag,
-        iterator::Signals,
-    };
-    for signal in [SIGINT, SIGTERM] {
-        flag::register_usize(signal, &INTERRUPT_SIGNAL, signal as usize)?;
-    }
-    let mut signals = Signals::new([SIGINT, SIGTERM])?;
-    thread::Builder::new().spawn(move || {
-        for _ in signals.forever() {
-            cancel_active_wait();
-        }
-    })?;
-    Ok(())
-}
-
-#[cfg(windows)]
-pub fn install_handler() -> anyhow::Result<()> {
-    ctrlc::set_handler(|| {
-        if INTERRUPT_SIGNAL.swap(2, Ordering::SeqCst) != 0 {
-            std::process::exit(130);
-        }
-        cancel_active_wait();
-    })?;
-    Ok(())
-}
-
-pub fn interrupted() -> bool {
-    INTERRUPT_SIGNAL.load(Ordering::SeqCst) != 0
-}
-
-pub fn interruption() -> Option<(&'static str, u8)> {
-    match INTERRUPT_SIGNAL.load(Ordering::SeqCst) {
-        0 => None,
-        #[cfg(unix)]
-        signal if signal == signal_hook::consts::SIGTERM as usize => Some(("SIGTERM", 143)),
-        _ => Some(("SIGINT", 130)),
-    }
-}
-
-#[derive(Debug)]
-struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("operation cancelled")
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-fn interruption_details(error: &anyhow::Error) -> String {
-    crate::failure::diagnostic_without(error, &|cause| cause.is::<Cancelled>())
-}
-
-pub fn report_interrupted(error: &anyhow::Error) {
-    let details = interruption_details(error);
-    if !details.is_empty() {
-        write_diagnostic(format_args!("{details}"));
-    }
-}
-
-#[test]
-fn interrupted_cleanup_reports_the_recovery_path_without_the_cancellation() {
-    let error = crate::failure::with_cleanup(
-        Err::<(), _>(interrupt_error().into()),
-        Err::<(), _>(anyhow::anyhow!("Inspect staging/tree")),
-        "Cleanup failed",
-    )
-    .unwrap_err();
-    assert_eq!(
-        interruption_details(&error),
-        "Cleanup failed: Inspect staging/tree"
-    );
-}
-
-#[test]
-fn failed_mask_restoration_preserves_the_interrupt_kind_and_reports_the_restore_error() {
-    let error = crate::failure::with_io_cleanup(
-        Err(interrupt_error()),
-        Err(io::Error::other("denied")),
-        "Signal mask restoration failed",
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(
-        interruption_details(&error.into()),
-        "Signal mask restoration failed: denied"
-    );
-}
-
-#[test]
-fn an_interrupted_cleanup_alone_does_not_leave_an_empty_label() {
-    let error = crate::failure::with_io_cleanup(
-        Ok(()),
-        Err(interrupt_error()),
-        "Signal mask restoration failed",
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert_eq!(interruption_details(&error.into()), "");
-}
-
-fn interrupt_error() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, Cancelled)
-}
-
-pub fn check_interrupted() -> anyhow::Result<()> {
-    if interrupted() {
-        return Err(interrupt_error().into());
-    }
-    Ok(())
-}
-
-struct InterruptRegistration(usize);
-
-impl InterruptRegistration {
-    fn new(cancel: impl FnMut() + Send + 'static) -> Self {
-        Self::register(on_interrupt(), cancel, false)
-    }
-
-    fn register(
-        mut state: MutexGuard<'_, Interrupts>,
-        mut cancel: impl FnMut() + Send + 'static,
-        protected: bool,
-    ) -> Self {
-        let already_signalled = interrupted();
-        // A protected child survives the first interrupt to finish cleanup. INTERRUPT_SIGNAL
-        // is set before the worker takes this lock, so when already_signalled is
-        // true but handled is zero, the first dispatch is still pending. Skip it
-        // for unprotected handlers too: cancel() below already handles that signal,
-        // and a second call can escalate to SIGKILL.
-        let mut skip_first = state.handled == 0 && (protected || already_signalled);
-        let id = state.next_id;
-        state.next_id = id.checked_add(1).expect("too many interrupt handlers");
-        let handler = Arc::new(Handler {
-            cancel: Mutex::new(None),
-        });
-        let mut slot = handler
-            .cancel
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        state.pending.insert(id, handler.clone());
-        drop(state);
-        if already_signalled && !protected {
-            cancel();
-        }
-        *slot = Some(Box::new(move || {
-            if skip_first {
-                skip_first = false;
-            } else {
-                cancel();
-            }
-        }));
-        Self(id)
-    }
-}
-
-impl Drop for InterruptRegistration {
-    fn drop(&mut self) {
-        let handler = on_interrupt()
-            .pending
-            .remove(&self.0)
-            .expect("interrupt handler is registered");
-        // Finish any callback already in flight and disarm snapshots before the child can be reaped.
-        handler.disarm();
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum InterruptPolicy {
-    Cancellable,
-    FinishCleanup,
-}
-
-impl InterruptPolicy {
-    pub fn check(self) -> anyhow::Result<()> {
-        match self {
-            Self::Cancellable => check_interrupted(),
-            Self::FinishCleanup => Ok(()),
-        }
-    }
-}
-
-// Never block SIGTTOU across spawn: a foreground hook must inherit normal job control.
-fn during_handoff(action: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    #[cfg(unix)]
-    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
-    #[cfg(unix)]
-    let previous = SigSet::from(Signal::SIGTTOU).thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
-    let result = action();
-    #[cfg(unix)]
-    let result = crate::failure::with_io_cleanup(
-        result,
-        previous.thread_set_mask(),
-        "Signal mask restoration failed",
-    );
-    result
-}
-
-fn report_during_handoff(message: std::fmt::Arguments<'_>) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "A failed diagnostic must not block child cancellation"
-    )]
-    let _ = during_handoff(|| {
-        write_diagnostic(message);
-        Ok(())
-    });
 }
 
 fn forward_diagnostics(mut errors: ChildStderr) {
@@ -477,9 +209,7 @@ struct Foreground {
     #[cfg(unix)]
     tty: Option<std::fs::File>,
     #[cfg(unix)]
-    pid: rustix::process::Pid,
-    #[cfg(unix)]
-    cancelled: std::sync::atomic::AtomicBool,
+    group: Arc<interrupt::ProcessGroup>,
 }
 
 pub struct TransactionChild<'a> {
@@ -492,7 +222,7 @@ pub struct TransactionChild<'a> {
 impl TransactionChild<'_> {
     pub fn verify(&self) -> anyhow::Result<()> {
         #[cfg(unix)]
-        let exited = self.foreground.exited()?;
+        let exited = self.foreground.group.exited()?;
         #[cfg(windows)]
         let exited = self.child.borrow_mut().try_wait()?.is_some();
         anyhow::ensure!(!exited, "Git exited before the transaction finished");
@@ -515,50 +245,6 @@ impl TransactionChild<'_> {
 
 #[cfg(unix)]
 impl Foreground {
-    fn group(&self) -> nix::unistd::Pid {
-        nix::unistd::Pid::from_raw(self.pid.as_raw_nonzero().get())
-    }
-
-    fn exited(&self) -> io::Result<bool> {
-        use rustix::process::{WaitId, WaitIdOptions, waitid};
-        let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
-        // On macOS, even an EXITED-only query can report a stopped child.
-        Ok(
-            rustix::io::retry_on_intr(|| waitid(WaitId::Pid(self.pid), options))?
-                .is_some_and(|event| event.exited() || event.killed() || event.dumped()),
-        )
-    }
-
-    fn signal(&self, signal: nix::sys::signal::Signal) {
-        use nix::errno::Errno;
-        let group = self.group();
-        if let Err(error) = nix::sys::signal::killpg(group, signal)
-            && !matches!(error, Errno::ESRCH)
-            && !(error == Errno::EPERM && matches!(self.exited(), Ok(true)))
-        {
-            report_during_handoff(format_args!(
-                "Could not send {signal} to child process group {group}: {error}"
-            ));
-        }
-    }
-
-    fn cancel(&self, first: nix::sys::signal::Signal) {
-        use nix::sys::signal::Signal;
-        if self.cancelled.swap(true, Ordering::SeqCst)
-            || first == Signal::SIGKILL
-            || matches!(self.exited(), Ok(true))
-        {
-            self.signal(Signal::SIGKILL);
-        } else {
-            self.signal(first);
-            self.signal(Signal::SIGCONT);
-        }
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
     fn wait(&self, mode: ChildMode, finished: mpsc::Receiver<()>) -> io::Result<()> {
         use nix::sys::signal::{Signal, raise};
         use nix::unistd::{getpgrp, tcgetpgrp};
@@ -567,16 +253,16 @@ impl Foreground {
         // Keep the leader unreaped until its cancellation handler is gone. Otherwise
         // a new process group could reuse the ID while we still target it.
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::STOPPED;
-        let wait = |flags| rustix::io::retry_on_intr(|| waitid(WaitId::Pid(self.pid), flags));
+        let wait = |flags| rustix::io::retry_on_intr(|| waitid(WaitId::Pid(self.group.pid), flags));
         while let Some(event) = wait(options)? {
             if event.exited() || event.killed() || event.dumped() {
-                if self.cancelled()
+                if self.group.cancelled()
                     || (self.tty.is_some()
                         && event.terminating_signal() == Some(Signal::SIGINT as i32))
                 {
                     // A descendant can outlive the leader with or without a copy of the pipes.
                     let _pipe_wait = finished.recv_timeout(std::time::Duration::from_secs(2));
-                    self.signal(Signal::SIGKILL);
+                    self.group.signal(Signal::SIGKILL);
                 }
                 return Ok(());
             }
@@ -595,8 +281,8 @@ impl Foreground {
                     "A noninteractive {kind} was stopped; it cannot read the terminal",
                 )));
             }
-            if self.cancelled() {
-                self.signal(Signal::SIGCONT);
+            if self.group.cancelled() {
+                self.group.signal(Signal::SIGCONT);
                 continue;
             }
             let Some(tty) = &self.tty else {
@@ -623,11 +309,11 @@ impl Foreground {
         if let Some(tty) = &self.tty {
             // Resume a child that tried to read before the handoff. On macOS,
             // SIGCONT can fail with EPERM when the child already exited.
-            let group = self.group();
+            let group = self.group.pgid();
             let handoff =
                 nix::unistd::tcsetpgrp(tty, group).and_then(|()| killpg(group, Signal::SIGCONT));
             if let Err(error) = handoff
-                && !self.exited()?
+                && !self.group.exited()?
             {
                 return Err(error.into());
             }
@@ -654,16 +340,16 @@ fn with_group<T>(
     use nix::unistd::{getpgrp, tcgetpgrp};
     use std::os::unix::process::ExitStatusExt;
 
-    let (protected, first_signal) = match mode {
-        ChildMode::Foreground
-        | ChildMode::Probe
-        | ChildMode::Transaction(InterruptPolicy::Cancellable) => (false, Signal::SIGTERM),
-        ChildMode::Protected => (true, Signal::SIGKILL),
-        ChildMode::Transaction(InterruptPolicy::FinishCleanup) => (true, Signal::SIGTERM),
+    let policy = match mode {
+        ChildMode::Foreground | ChildMode::Probe => InterruptPolicy::Cancellable,
+        ChildMode::Protected => InterruptPolicy::FinishCleanup,
+        ChildMode::Transaction(policy) => policy,
     };
-    if !protected && interrupted() {
-        return Err(interrupt_error().into());
-    }
+    policy.check()?;
+    let first_signal = match mode {
+        ChildMode::Protected => Signal::SIGKILL,
+        ChildMode::Foreground | ChildMode::Probe | ChildMode::Transaction(_) => Signal::SIGTERM,
+    };
     let parent = getpgrp();
     // Hooks may read /dev/tty even if the caller redirected standard input.
     let terminal = if mode.noninteractive().is_some() {
@@ -673,18 +359,15 @@ fn with_group<T>(
             .ok()
             .filter(|tty| tcgetpgrp(tty).ok() == Some(parent))
     };
-    use std::os::unix::process::CommandExt;
-    // A child can signal us before spawn returns. Dispatch only once its group is registered.
-    let state = on_interrupt();
-    let mut child = command.process_group(0).spawn()?;
-    let foreground = Arc::new(Foreground {
+    let interrupt::SpawnedGroup {
+        mut child,
+        group,
+        registration,
+    } = interrupt::spawn_group(command, policy, first_signal)?;
+    let foreground = Foreground {
         tty: terminal,
-        pid: rustix::process::Pid::from_child(&child),
-        cancelled: false.into(),
-    });
-    let target = foreground.clone();
-    let registration =
-        InterruptRegistration::register(state, move || target.cancel(first_signal), protected);
+        group,
+    };
     let job = (|| -> anyhow::Result<_> {
         foreground.handoff()?;
         // A stopped process can hold a pipe open while the caller waits for EOF.
@@ -695,20 +378,20 @@ fn with_group<T>(
             let monitor = thread::Builder::new().spawn_scoped(scope, move || {
                 monitored
                     .wait(mode, finished)
-                    .inspect_err(|_| monitored.signal(Signal::SIGKILL))
+                    .inspect_err(|_| monitored.group.signal(Signal::SIGKILL))
             })?;
             let result = interact(&mut child, &foreground);
             // A transaction closes stdin on error so Git sees EOF and can release its locks.
             // Lost output pipes, in contrast, can leave a writer blocked forever.
             if result.is_err() && !graceful_eof {
-                foreground.signal(Signal::SIGKILL);
+                foreground.group.signal(Signal::SIGKILL);
             }
             drop(done);
             let monitored = monitor.join().expect("waiting for a child does not panic");
             Ok((result, monitored))
         })
     })()
-    .inspect_err(|_| foreground.signal(Signal::SIGKILL))
+    .inspect_err(|_| foreground.group.signal(Signal::SIGKILL))
     .and_then(|(result, monitored)| {
         let ((), value) = join_results(monitored, result, None)?;
         Ok(value)
@@ -720,12 +403,7 @@ fn with_group<T>(
         if let Ok(status) = &status
             && status.signal() == Some(Signal::SIGINT as i32)
         {
-            let mut state = on_interrupt();
-            if INTERRUPT_SIGNAL.fetch_max(signal_hook::consts::SIGINT as usize, Ordering::SeqCst)
-                == 0
-            {
-                state.handled = state.handled.saturating_add(1);
-            }
+            interrupt::record_child_sigint();
         }
         restored
     } else {
@@ -743,9 +421,7 @@ fn with_group<T>(
 fn run(command: &mut Command) -> anyhow::Result<Output> {
     use shared_child::SharedChild;
 
-    if interrupted() {
-        return Err(interrupt_error().into());
-    }
+    check_interrupted()?;
     let child = Arc::new(SharedChild::spawn(command)?);
     let target = child.clone();
     let _registration = InterruptRegistration::new(move || {
@@ -767,19 +443,29 @@ fn run(command: &mut Command) -> anyhow::Result<Output> {
     })
 }
 
-#[cfg(all(unix, test))]
-fn run_in_signal_subprocess() -> bool {
-    const CHILD: &str = "WORKTREE_ADD_TEST_ISOLATED_SIGNALS";
-    if std::env::var_os(CHILD).is_some() {
-        return true;
+#[cfg(unix)]
+#[test]
+fn first_interrupt_during_failure_cleanup_preserves_the_rollback_transaction() {
+    use std::io::{BufRead, Write};
+    if !run_in_signal_subprocess() {
+        return;
     }
-    let result = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", thread::current().name().unwrap()])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{result:?}");
-    false
+    let status = exchange(
+        InterruptPolicy::FinishCleanup,
+        &mut Command::new("/bin/cat"),
+        |mut input, output, _| {
+            let mut reader = io::BufReader::new(output);
+            interrupt::simulate_sigterm();
+            assert!(interrupted());
+            writeln!(input, "commit")?;
+            let mut reply = String::new();
+            reader.read_line(&mut reply)?;
+            assert_eq!(reply, "commit\n");
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(status.success());
 }
 
 #[cfg(unix)]
@@ -795,30 +481,6 @@ fn a_transaction_refusal_keeps_its_own_diagnostic() {
         format!("{error:#}"),
         "Destination changed; refusing replacement"
     );
-}
-
-#[cfg(unix)]
-#[test]
-fn first_interrupt_during_failure_cleanup_preserves_the_rollback_transaction() {
-    use std::io::{BufRead, Write};
-    if !run_in_signal_subprocess() {
-        return;
-    }
-    let status = exchange(
-        InterruptPolicy::FinishCleanup,
-        &mut Command::new("/bin/cat"),
-        |mut input, output, _| {
-            let mut reader = io::BufReader::new(output);
-            cancel_active_wait();
-            writeln!(input, "commit")?;
-            let mut reply = String::new();
-            reader.read_line(&mut reply)?;
-            assert_eq!(reply, "commit\n");
-            Ok(())
-        },
-    )
-    .unwrap();
-    assert!(status.success());
 }
 
 #[cfg(unix)]
@@ -1046,82 +708,22 @@ fn terminal_jobs_restore_the_foreground_after_exit_and_suspension() {
 
 #[cfg(unix)]
 #[test]
-fn finishing_an_earlier_child_does_not_remove_a_later_cancellation_handler() {
-    if !run_in_signal_subprocess() {
-        return;
-    }
-    let (sender, receiver) = mpsc::channel();
-    let first = InterruptRegistration::new(|| panic!("cancelled finished child"));
-    let second = InterruptRegistration::new(move || sender.send(()).unwrap());
-    drop(first);
-    cancel_active_wait();
-    receiver.try_recv().unwrap();
-    drop(second);
-    assert!(on_interrupt().pending.is_empty());
-}
-
-#[cfg(unix)]
-#[test]
-fn interrupt_snapshots_do_not_hold_the_registry_or_reactivate_finished_handlers() {
-    if !run_in_signal_subprocess() {
-        return;
-    }
-    let registration = InterruptRegistration::new(|| {
-        assert!(ON_INTERRUPT.try_lock().is_ok());
-    });
-    let stale = on_interrupt().pending[&registration.0].clone();
-    cancel_active_wait();
-    drop(registration);
-    assert!(stale.cancel.lock().unwrap().is_none());
-}
-
-#[cfg(unix)]
-#[test]
 fn a_prepared_transaction_requires_a_live_child_without_a_terminal() {
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
     let mut git = Command::new("/usr/bin/true").spawn().unwrap();
     let foreground = Foreground {
         tty: None,
-        pid: Pid::from_child(&git),
-        cancelled: false.into(),
+        group: Arc::new(interrupt::ProcessGroup::new(&git)),
     };
     let transaction = TransactionChild {
         foreground: &foreground,
     };
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(foreground.pid), options)).unwrap();
+    rustix::io::retry_on_intr(|| waitid(WaitId::Pid(foreground.group.pid), options)).unwrap();
     let result: anyhow::Result<()> =
         transaction.while_prepared(|| panic!("reservation already lost"));
     assert!(git.wait().unwrap().success());
     assert!(result.unwrap_err().to_string().contains("Git exited"));
-}
-
-#[cfg(unix)]
-#[test]
-fn a_further_signal_exits_even_when_a_cancelled_wait_is_still_registered() {
-    const CHILD: &str = "WORKTREE_ADD_TEST_STUCK_WAIT";
-    if std::env::var_os(CHILD).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", thread::current().name().unwrap()])
-            .env(CHILD, "1")
-            .output()
-            .unwrap()
-            .status;
-        assert_eq!(status.code(), Some(143));
-        return;
-    }
-    let (writer, reader) = mpsc::channel();
-    let _registration =
-        InterruptRegistration::register(on_interrupt(), move || writer.send(()).unwrap(), true);
-    INTERRUPT_SIGNAL.store(signal_hook::consts::SIGTERM as usize, Ordering::SeqCst);
-    cancel_active_wait();
-    assert!(reader.try_recv().is_err());
-    cancel_active_wait();
-    reader.try_recv().unwrap();
-    cancel_active_wait();
-    reader.try_recv().unwrap();
-    cancel_active_wait();
-    panic!("still waiting after force exit");
 }
 
 #[cfg(unix)]
@@ -1148,7 +750,7 @@ wait
 
 #[cfg(unix)]
 #[test]
-fn a_stopped_probe_returns_an_error_without_taking_the_terminal() {
+fn a_stopped_probe_reports_a_noninteractive_probe_error() {
     let error = probe(Command::new("/bin/sh").args(["-c", "kill -STOP $$"])).unwrap_err();
     assert!(
         error.to_string().contains("noninteractive probe"),
@@ -1199,7 +801,7 @@ wait
 #[test]
 fn cancellation_resumes_a_stopped_command_to_deliver_termination() {
     use nix::sys::signal::Signal;
-    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    use rustix::process::{WaitId, WaitIdOptions, waitid};
     use std::os::unix::process::CommandExt;
 
     let child = Command::new("/bin/sh")
@@ -1217,15 +819,14 @@ exec sleep 10
         .unwrap();
     let foreground = Foreground {
         tty: None,
-        pid: Pid::from_child(&child),
-        cancelled: false.into(),
+        group: Arc::new(interrupt::ProcessGroup::new(&child)),
     };
     let options = WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-    let event = rustix::io::retry_on_intr(|| waitid(WaitId::Pid(foreground.pid), options))
+    let event = rustix::io::retry_on_intr(|| waitid(WaitId::Pid(foreground.group.pid), options))
         .unwrap()
         .unwrap();
-    let reported_exit = foreground.exited();
-    foreground.cancel(Signal::SIGTERM);
+    let reported_exit = foreground.group.exited();
+    foreground.group.cancel(Signal::SIGTERM);
     let result = child.wait_with_output().unwrap();
     assert_eq!(event.stopping_signal(), Some(Signal::SIGSTOP as i32));
     assert!(!reported_exit.unwrap());
