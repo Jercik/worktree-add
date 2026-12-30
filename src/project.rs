@@ -59,21 +59,6 @@ impl<'a> Project<'a> {
         Ok(read_manifest(root)?.map(|manifest| Self { root, manifest }))
     }
 
-    fn preview_setup(log: &Logger) -> Result<()> {
-        log.preview(
-            "Would install dependencies if the new worktree’s root package.json parses as a JSON object and the detected package manager is supported. A missing file skips setup. A read or parse error stops the run. With a root manifest, setup stops if the root or a checked ancestor contains rush.json or detection reports Rush. In that case, pass --no-setup and run rush install in the new worktree.",
-        )?;
-        log.preview("Would run next typegen if all checks pass after installation:")?;
-        log.plan_detail(format!(
-            "The root package.json declares next as a nonempty string in {NEXT_PRIMARY} or {NEXT_FALLBACK}. The tool checks {NEXT_FALLBACK} only if {NEXT_PRIMARY}.next is missing or null."
-        ))?;
-        log.plan_detail(format!(
-            "At least one of these directories exists in the new worktree: {}.",
-            NEXT_ROUTES.join(", ")
-        ))?;
-        log.plan_detail("The installed Next.js CLI help command succeeds and lists typegen.")
-    }
-
     fn is_next_app(&self) -> Result<bool> {
         let version = |section: &str| self.manifest.get(section)?.get("next");
         let next = version(NEXT_PRIMARY)
@@ -108,9 +93,24 @@ fn offers_typegen(help: &[u8]) -> bool {
         .any(|line| line.trim_start().starts_with("typegen "))
 }
 
+fn preview_setup(log: &Logger) -> Result<()> {
+    log.preview(
+        "Would install dependencies if the new worktree’s root package.json parses as a JSON object and the detected package manager is supported. A missing file skips setup. A read or parse error stops the run. With a root manifest, setup stops if the root or a checked ancestor contains rush.json or detection reports Rush. In that case, pass --no-setup and run rush install in the new worktree.",
+    )?;
+    log.preview("Would run next typegen if all checks pass after installation:")?;
+    log.plan_detail(format!(
+        "The root package.json declares next as a nonempty string in {NEXT_PRIMARY} or {NEXT_FALLBACK}. The tool checks {NEXT_FALLBACK} only if {NEXT_PRIMARY}.next is missing or null."
+    ))?;
+    log.plan_detail(format!(
+        "At least one of these directories exists in the new worktree: {}.",
+        NEXT_ROUTES.join(", ")
+    ))?;
+    log.plan_detail("The installed Next.js CLI help command succeeds and lists typegen.")
+}
+
 pub fn setup(destination: &Path, log: &Logger) -> Result<()> {
     if log.dry_run {
-        return Project::preview_setup(log);
+        return preview_setup(log);
     }
     let Some(project) = Project::load(destination)? else {
         return Ok(());
