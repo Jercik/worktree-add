@@ -55,34 +55,41 @@ fn a_failing_checkout_hook_keeps_its_registration_and_commit() {
 }
 
 #[test]
-fn replacing_a_worktree_during_checkout_does_not_make_rollback_remove_its_replacement() {
-    for exit in [0, 1] {
-        let fixture = Repo::new();
-        fixture.npm("touch \"$HOME/setup-started\"");
-        fixture.git(&["branch", "keep"]);
-        fixture.hook(&format!(
-            r#"old="$PWD"
+fn rollback_preserves_the_replacement_after_a_successful_checkout_hook() {
+    assert_checkout_replacement_survives(0);
+}
+
+#[test]
+fn rollback_preserves_the_replacement_after_a_failed_checkout_hook() {
+    assert_checkout_replacement_survives(1);
+}
+
+fn assert_checkout_replacement_survives(exit: u8) {
+    let fixture = Repo::new();
+    fixture.npm("touch \"$HOME/setup-started\"");
+    fixture.git(&["branch", "keep"]);
+    fixture.hook(&format!(
+        r#"old="$PWD"
 git worktree move "$old" ../moved
 git -c core.hooksPath=/dev/null worktree add --quiet -- "$old" keep
 exit {exit}"#
-        ));
-        let output = fixture.run(&["topic", "--no-copy"], 1);
-        let warning = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            warning.contains("Another checkout may now occupy the destination.")
-                && warning.contains("Remove only a checkout you can identify as this run’s"),
-            "{warning}"
-        );
-        assert!(!fixture.sandbox.path().join("setup-started").exists());
-        assert_eq!(
-            fixture.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
-            "refs/heads/keep"
-        );
-        assert_eq!(
-            fixture.git(&["-C", "../moved", "symbolic-ref", "HEAD"]),
-            "refs/heads/topic"
-        );
-    }
+    ));
+    let output = fixture.run(&["topic", "--no-copy"], 1);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("Another checkout may now occupy the destination.")
+            && warning.contains("Remove only a checkout you can identify as this run’s"),
+        "{warning}"
+    );
+    assert!(!fixture.sandbox.path().join("setup-started").exists());
+    assert_eq!(
+        fixture.git(&["-C", "../sample project-topic", "symbolic-ref", "HEAD"]),
+        "refs/heads/keep"
+    );
+    assert_eq!(
+        fixture.git(&["-C", "../moved", "symbolic-ref", "HEAD"]),
+        "refs/heads/topic"
+    );
 }
 
 #[test]
