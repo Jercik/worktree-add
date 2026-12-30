@@ -88,26 +88,26 @@ With Cargo's default caret requirements, `"0.12"` allows `0.12.x` but not `0.13.
 
 # Rule: Make Rust Failures Visible
 
-Outside tests:
-
-- Never call `.unwrap()`, even on a mutex or a valid literal. Handle the failure, return it with `?`, or use `.expect("...")` stating why the value must exist.
-- Never panic in `Drop`: a second panic during unwinding aborts the process. Never panic in a thread or task that handles signals: it can leave the program unable to shut down.
-- Recover a poisoned lock with `PoisonError::into_inner` only if you know the protected data is still valid or you rebuild it before use. Otherwise, stop the affected operation and report the failure without using the data. In `Drop`, use the stderr helper below and continue any independent cleanup. In a signal task or thread, notify the caller so it can shut down safely.
-- Never slice a string or look up a map key with `[...]`. Index or slice an array, slice or `Vec` with `[...]` only where Clippy can prove the position is in bounds, such as a constant index into a fixed-size array. A bounds check beforehand does not count. Otherwise use an iterator, `.get()`, `split_once` or a slice pattern, and handle the missing case. Where code computes many array or slice positions itself, such as a pixel loop, put `#[allow(clippy::indexing_slicing, reason = "...")]` on the smallest function or module and state what keeps the indexes in bounds.
-- Return, handle or log every `Err`. Except as the next point allows, never drop one with `let _ =`, `_ =`, `drop(...)`, an unused `_name` or an empty `Err(_)` arm, even where Clippy misses it. Skip an `Err` with `if let Ok(...)`, or turn it into `None` or a default, only when every possible error means the value is absent or invalid, as when parsing text. This also applies when Clippy suggests `if let Ok(...)` in place of an empty `Err(_)` arm. For files, processes, locks, databases, tasks and signal handlers, treat only the expected kind, such as `NotFound`, as absence.
-- Prefer an operation that cannot fail, such as `watch::Sender::send_replace` over `send`, to discarding its error. A clean-up guard, such as `tempfile`'s or Tokio's `kill_on_drop`, can fail but hides it: use one only where a leftover is harmless and no later step needs the clean-up finished. As a last resort, put `#[expect(clippy::let_underscore_must_use, reason = "...")]` on the one `let _ =` statement and say why the failure needs no response.
-- When writing command results or confirmations to stdout (except in build scripts), check writer setup, each write and the final flush. On Unix, `io::stdout()` can hide `EBADF` when stdout is read-only. Use a writer that reports the error, for example by cloning the descriptor with `io::stdout().as_fd().try_clone_to_owned().map(File::from)`. Use `write!` or `writeln!` for formatted output, not `print!` or `println!`, which can panic or lose output.
-- If stdout only confirms a successful change the command cannot undo, such as sending a message, keep the successful exit status even if writer setup, a write or the flush fails. This includes a closed pipe. Report the error through the program's stderr helper so nobody repeats the change.
-- For other command results, such as a report or a query response, return stdout errors so the command exits unsuccessfully. If the reader closed the pipe, finish any change already started, then exit with the status the command documents, or 141 if it documents none. Check for that where stdout is written: `BrokenPipe` from a child process or socket is a failure.
-- Define one stderr helper per program for diagnostics that must not interrupt the caller. Have it ignore a failed write under the `#[expect]` above. Use it for failed confirmations, in a service, a spawned thread or task, a `Drop` or while holding a lock. Use `eprintln!` only on a command's main thread, for a message the command can safely stop at: it panics when the write fails.
-- Never lock or write from a raw signal handler, such as one installed with `sigaction`: it can deadlock with the code it interrupted. Have it only notify a thread or task that does the work, as `signal-hook` iterators and Tokio's signal streams do.
-- Wait for a service's long-lived tasks alongside its stop signal. If one ends early, log why and stop the program with a failure status: checking tasks only at shutdown leaves a broken service running. Treat a client disconnecting as normal, and log other connection errors.
-
 Everywhere, including tests:
 
-- Give every `#[allow]` and `#[expect]` a `reason`. First try to change the code so it needs neither.
-- Match enums defined in the same repository without a catch-all arm, so a new variant fails to compile until each match handles it. Exception: include the catch-all Rust requires for a `#[non_exhaustive]` enum from another crate, even in the same repository.
-- Return an error enum when a caller handles some failures differently from others. When every failure is only reported, use `anyhow` with `.context("...")` naming the file, URL or command involved. Where a repository decision rules out third-party crates, or the repository root has `scripts/build-native-executables.ts` and the crate is in the root Cargo workspace, put that detail in a standard library error instead.
+- First try to fix the lint in code. Give every remaining `#[allow]` and `#[expect]` a `reason`.
+- Match repository enums without a catch-all so new variants break the build. Include a catch-all where Rust requires one for another crate’s `#[non_exhaustive]` enum, even within this repository.
+- Return an error enum when callers distinguish failures. For report-only errors use `anyhow` with `.context("...")` naming the file, URL or command. Put that context in a standard library error instead if the repository forbids third-party crates or the crate belongs to the root Cargo workspace and the root contains `scripts/build-native-executables.ts`.
+
+Outside tests:
+
+- Never use `.unwrap()`, even on locks or literals. Handle the failure, propagate it with `?` or use `.expect("...")` explaining why failure is impossible.
+- Never panic in `Drop` or signal-handling tasks or threads. Recover a poisoned lock with `PoisonError::into_inner` only if the protected data remains valid or you rebuild it before use. Otherwise stop that operation without using the data and report the failure. In `Drop`, use the stderr helper below and continue independent cleanup. In a signal task or thread, report the failure to the code responsible for shutting down the program.
+- Never use `[]` for string slices or map lookups. For arrays, slices and vectors, use it only when Clippy proves the bounds. A preceding bounds check doesn’t qualify. Otherwise iterate, use `.get()`, `split_once` or a slice pattern and handle missing values. Code computing many array or slice positions itself, such as a pixel loop, may opt out with `#[allow(clippy::indexing_slicing, reason = "...")]` on the smallest function or module that needs it. State what keeps the indexes in bounds.
+- Return, handle or log every `Err`. Don’t hide failures with `drop`, unused bindings or empty arms. Skip errors with `if let Ok(...)` or convert them to absence or defaults only if every possible error means missing or invalid input, even when Clippy suggests it. For I/O, locks, databases, processes, tasks and signals, treat only the expected error kind, such as `NotFound`, as absence.
+- Prefer infallible operations like `watch::Sender::send_replace` to discarding errors. Use guards that hide cleanup errors only if leftovers are harmless and nothing depends on cleanup finishing. As a last resort annotate one `let _ =` statement with `#[expect(clippy::let_underscore_must_use, reason = "...")]` explaining why no response is needed.
+- Use one non-panicking stderr helper per program for diagnostics that must not interrupt the caller, including in services, spawned threads or tasks, `Drop`, failed confirmations and code holding locks. Ignore failed writes there with the single-statement exception above. Use `eprintln!` only on a command’s main thread where a panic on write failure is safe.
+
+Outside tests, before adding, changing or reviewing stdout results or confirmations (except in build scripts), service supervision, connection errors or signal handling:
+
+Call the Skill tool with `rust-tools`.
+
+Without a Skill tool, read `rust-tools/SKILL.md` from the harness’s skill catalog or directory. Report a missing skill rather than guessing. Read the applicable Rust failure handling references. A failed confirmation must not invite repeating an irreversible change. A service must detect an unexpected task exit before shutdown.
 
 # Rule: Isolate Unsafe Rust
 
