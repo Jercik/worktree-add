@@ -1336,32 +1336,45 @@ fi"#,
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_changed_or_missing_tip_stops_before_replacement() {
-    for (change, expected) in [
-        (
-            "git update-ref -d refs/remotes/origin/topic",
-            "Fetched branch 'origin/topic' changed",
-        ),
-        (
-            "git update-ref refs/remotes/origin/topic HEAD",
-            "Fetched branch 'origin/topic' changed",
-        ),
-        (
-            "git update-ref refs/heads/topic HEAD",
-            "Local branch 'topic' changed",
-        ),
-    ] {
-        let repo = Repo::new();
-        if change.contains("refs/heads/topic") {
-            repo.git(&["branch", "topic"]);
-        }
-        repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
-        repo.git(&["commit", "--allow-empty", "-m", "other tip"]);
-        let target = repo.sandbox.path().join("sample project-topic");
-        fs::create_dir(&target).unwrap();
-        fs::write(target.join("keep"), "valuable").unwrap();
-        repo.intercept_git(
-            r#"if [ "$1" = fetch ]; then
+fn a_deleted_fetched_tip_stops_before_replacement() {
+    assert_tip_change_stops_replacement(
+        &Repo::new(),
+        "git update-ref -d refs/remotes/origin/topic",
+        "Fetched branch 'origin/topic' changed",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_moved_fetched_tip_stops_before_replacement() {
+    assert_tip_change_stops_replacement(
+        &Repo::new(),
+        "git update-ref refs/remotes/origin/topic HEAD",
+        "Fetched branch 'origin/topic' changed",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_moved_local_tip_stops_before_replacement() {
+    let repo = Repo::new();
+    repo.git(&["branch", "topic"]);
+    assert_tip_change_stops_replacement(
+        &repo,
+        "git update-ref refs/heads/topic HEAD",
+        "Local branch 'topic' changed",
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn assert_tip_change_stops_replacement(repo: &Repo, change: &str, expected: &str) {
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["commit", "--allow-empty", "-m", "other tip"]);
+    let target = repo.sandbox.path().join("sample project-topic");
+    fs::create_dir(&target).unwrap();
+    fs::write(target.join("keep"), "valuable").unwrap();
+    repo.intercept_git(
+        r#"if [ "$1" = fetch ]; then
     git "$@"
     touch "$HOME/fetched"
     exit 0
@@ -1369,14 +1382,13 @@ fi
 if [ "$1" = worktree ] && [ "$2" = list ] && [ -f "$HOME/fetched" ]; then
     CHANGE
 fi"#
-            .replace("CHANGE", change)
-            .as_str(),
-        );
-        let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains(expected), "{stderr}");
-        assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
-    }
+        .replace("CHANGE", change)
+        .as_str(),
+    );
+    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected), "{stderr}");
+    assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
 }
 
 #[cfg(unix)]
