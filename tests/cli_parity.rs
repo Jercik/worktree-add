@@ -785,29 +785,39 @@ fn an_unwritable_preview_is_a_failure() {
 }
 
 #[test]
-fn help_lists_the_precautions_before_unattended_replacement() {
-    for flag in ["-h", "--help"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_worktree-add"))
-            .arg(flag)
-            .output()
-            .unwrap();
-        expect_status(&output, 0);
-        let help = String::from_utf8(output.stdout).unwrap();
-        let (_, warnings) = help.split_once("Before using --yes:").unwrap();
-        let mut lines = warnings
-            .lines()
-            .map(str::trim_start)
-            .filter(|line| !line.is_empty());
-        for prefix in [
-            "- Preview with --dry-run.",
-            "- Check for worktrees of other repositories",
-            "Their locks",
-            "- Back up any linked worktree",
-            "This flag moves the destination to trash",
-        ] {
-            assert!(lines.next().unwrap().starts_with(prefix), "{warnings}");
-        }
-    }
+fn short_help_lists_the_precautions_before_unattended_replacement() {
+    assert_replacement_precautions("-h");
+}
+
+#[test]
+fn long_help_lists_the_precautions_before_unattended_replacement() {
+    assert_replacement_precautions("--help");
+}
+
+fn assert_replacement_precautions(flag: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_worktree-add"))
+        .arg(flag)
+        .output()
+        .unwrap();
+    expect_status(&output, 0);
+    let help = String::from_utf8(output.stdout).unwrap();
+    let (_, warnings) = help
+        .split_once("Before using --yes:")
+        .unwrap_or_else(|| panic!("{flag}: missing 'Before using --yes:' in {help}"));
+    let mut words = warnings.split_whitespace();
+    let mut expect_warning = |expected: &str| {
+        let count = expected.split_whitespace().count();
+        let actual = words.by_ref().take(count).collect::<Vec<_>>().join(" ");
+        assert_eq!(
+            actual, expected,
+            "{flag}: expected {expected:?} next in {warnings}"
+        );
+    };
+    expect_warning("- Preview with --dry-run. Different branches can share a destination.");
+    expect_warning("- Check for worktrees of other repositories at or inside it.");
+    expect_warning("Their locks won’t prevent replacement.");
+    expect_warning("- Back up any linked worktree’s staged changes outside the destination.");
+    expect_warning("This flag moves the destination to trash without prompting.");
 }
 
 #[cfg(unix)]
