@@ -180,14 +180,11 @@ fn an_unborn_checkout_matches_the_installed_git_capability() {
 fn older_git_is_refused_before_creating_an_unborn_worktree() {
     let fixture = Repo::new();
     fixture.git(&["checkout", "--orphan", "new-root"]);
-    super::executable(
-        &fixture,
-        "git",
+    fixture.intercept_git(
         r#"if [ "$1" = --version ]; then
     printf '%s\n' 'git version 2.41.0'
     exit 0
-fi
-PATH=${PATH#*:} exec git "$@""#,
+fi"#,
     );
     let output = fixture.run(&["topic"], 1);
     assert_eq!(
@@ -212,15 +209,9 @@ fn a_remote_ref_with_a_matching_suffix_is_not_the_requested_branch() {
 #[test]
 fn rollback_preserves_edits_between_branch_creation_and_the_config_snapshot() {
     let fixture = inherited_tracking("origin");
-    super::executable(
-        &fixture,
-        "git",
-        r#"export PATH=${PATH#*:}
-if [ "$1" = config ] && [ "${2:-}" = --local ] && [ "$(git config branch.topic.rebase)" = true ]; then
+    fixture.intercept_git(r#"if [ "$1" = config ] && [ "${2:-}" = --local ] && [ "$(git config branch.topic.rebase)" = true ]; then
     git config branch.topic.rebase false
-fi
-exec git "$@""#,
-    );
+fi"#);
     fixture.npm(
         r#"git config branch.topic.rebase > "$HOME/checkout-attempted"
 git config branch.topic.rebase true
