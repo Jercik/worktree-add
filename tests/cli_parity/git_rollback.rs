@@ -534,21 +534,23 @@ fn rollback_preserves_an_unrelated_registration_without_a_backlink() {
 }
 
 #[test]
-fn branch_namespace_conflicts_block_replacement_previews() {
-    for (existing, requested) in [("feature", "feature/topic"), ("feature/topic", "feature")] {
-        let repo = Repo::new();
-        repo.git(&["branch", existing]);
-        let dest = repo
-            .sandbox
-            .path()
-            .join(format!("sample project-{}", requested.replace('/', "-")));
-        fs::write(&dest, "keep").unwrap();
-        let result = repo.run(&[requested, "--dry-run", "--yes"], 1);
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("conflicts with existing local ref")
-        );
-        assert_eq!(fs::read(dest).unwrap(), b"keep");
-    }
+fn an_existing_parent_branch_blocks_the_child_replacement_preview() {
+    assert_namespace_conflict("feature", "feature/topic", "sample project-feature-topic");
+}
+
+#[test]
+fn an_existing_child_branch_blocks_the_parent_replacement_preview() {
+    assert_namespace_conflict("feature/topic", "feature", "sample project-feature");
+}
+
+fn assert_namespace_conflict(existing: &str, requested: &str, destination: &str) {
+    let repo = Repo::new();
+    repo.git(&["branch", existing]);
+    let dest = repo.sandbox.path().join(destination);
+    fs::write(&dest, "keep").unwrap();
+    let result = repo.run(&[requested, "--dry-run", "--yes"], 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("conflicts with existing local ref"));
+    assert_eq!(fs::read(dest).unwrap(), b"keep");
 }
 
 #[test]
