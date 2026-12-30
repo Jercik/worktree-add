@@ -6,7 +6,7 @@ use same_file::Handle;
 
 use super::{
     WorktreePlan, Worktrees,
-    registration::{CheckoutLocation, RemovalRegistration},
+    registration::{CheckoutLocation, Registration, RemovalRegistration},
 };
 use crate::check_interrupted;
 use crate::failure::with_cleanup;
@@ -14,7 +14,7 @@ use crate::failure::with_cleanup;
 use super::identity::{PinnedEntry, contains_path};
 use anyhow::bail;
 impl Worktrees {
-    pub fn replacement(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
+    fn replaceable_registration(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
         self.check_primary(path)?;
         self.removable_registration(path)
     }
@@ -30,7 +30,17 @@ impl Worktrees {
         Ok(())
     }
 
-    pub fn removable_registration(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
+    pub(super) fn verify_rollback_registration(
+        &self,
+        path: &Path,
+        expected: &Registration,
+    ) -> Result<()> {
+        self.removable_registration(path)?
+            .context("Registration disappeared; refusing rollback")?
+            .require_rollback(expected)
+    }
+
+    fn removable_registration(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
         let current = self.isolated_registration(path)?;
         if let Some(entry) = &current {
             entry.require_checkout(CheckoutLocation::at(path))?;
@@ -222,7 +232,7 @@ pub(super) fn inspect_destination(
     let worktrees = Worktrees::available(root, branch)?;
     let path = worktrees.destination(branch)?;
     let identity = PinnedEntry::capture(&path)?;
-    let registration = worktrees.replacement(&path)?;
+    let registration = worktrees.replaceable_registration(&path)?;
     ensure!(
         identity.is_some() || registration.is_none(),
         "Destination disappeared during registration lookup"
@@ -264,7 +274,7 @@ impl Replacement<'_> {
         plan.check_tracking_unchanged()?;
         let verify = |current: &Worktrees| -> Result<()> {
             ensure!(
-                current.replacement(path)? == self.existing.registration,
+                current.replaceable_registration(path)? == self.existing.registration,
                 "Destination registration changed; refusing replacement"
             );
             self.verify(path)

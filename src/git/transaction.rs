@@ -243,10 +243,7 @@ impl CheckoutTransaction<'_> {
         if let Some(registration) = &self.registration {
             let verify = |candidate: &Path| -> Result<()> {
                 let worktrees = self.verify_checkout(candidate)?;
-                worktrees
-                    .removable_registration(candidate)?
-                    .context("Registration disappeared; refusing rollback")?
-                    .require_rollback(registration)?;
+                worktrees.verify_rollback_registration(candidate, registration)?;
                 ensure!(
                     self.directory.present_at(candidate)?,
                     "Reserved directory disappeared"
