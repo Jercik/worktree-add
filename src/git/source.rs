@@ -104,10 +104,7 @@ impl Expected<'_> {
 }
 
 pub(super) enum Checkout<'a> {
-    Local {
-        tip: &'a str,
-        fast_forward: Option<&'a str>,
-    },
+    Local(&'a str),
     FromCommit(&'a str),
     Orphan,
 }
@@ -115,17 +112,23 @@ pub(super) enum Checkout<'a> {
 impl Source {
     pub(super) fn requires_commit(&self) -> bool {
         match self.checkout() {
-            Checkout::Local { .. } | Checkout::FromCommit(_) => true,
+            Checkout::Local(_) | Checkout::FromCommit(_) => true,
             Checkout::Orphan => false,
+        }
+    }
+
+    pub(super) fn fast_forward(&self) -> Option<(&str, &str)> {
+        match self {
+            Self::Local { tip, fast_forward } => {
+                fast_forward.as_deref().map(|to| (tip.as_str(), to))
+            }
+            Self::Head(_) | Self::Origin { .. } => None,
         }
     }
 
     pub(super) fn checkout(&self) -> Checkout<'_> {
         match self {
-            Self::Local { tip, fast_forward } => Checkout::Local {
-                tip,
-                fast_forward: fast_forward.as_deref(),
-            },
+            Self::Local { tip, .. } => Checkout::Local(tip),
             Self::Origin { tip: start, .. }
             | Self::Head(Head::Attached { start, .. } | Head::Detached(start)) => {
                 Checkout::FromCommit(start)

@@ -11,11 +11,7 @@ impl super::WorktreePlan<'_> {
     pub(super) fn check_ref_storage(&self) -> Result<()> {
         let log = self.log;
         let branch = &self.branch;
-        let advances_branch = match &self.source {
-            Source::Local { fast_forward, .. } => fast_forward.is_some(),
-            Source::Head(_) | Source::Origin { .. } => false,
-        };
-        if self.existing.is_some() || advances_branch {
+        if self.existing.is_some() || self.source.fast_forward().is_some() {
             require_files_ref_storage(&self.root)?;
         } else if log.dry_run
             && !matches!(self.source, Source::Local { .. })

@@ -156,11 +156,8 @@ impl CheckoutTransaction<'_> {
         let reference = local_ref(branch);
         plan.source.verify_start(root, branch)?;
         let start = match plan.source.checkout() {
-            Checkout::Local {
-                tip: from,
-                fast_forward,
-            } => {
-                if let Some(to) = fast_forward {
+            Checkout::Local(tip) => {
+                let expected = if let Some((from, to)) = plan.source.fast_forward() {
                     log.detail(format!("Fast-forwarding '{branch}' from {from} to {to}."));
                     log.step(format!(
                         "Fast-forwarding local '{branch}' to origin/{branch} …"
@@ -168,9 +165,12 @@ impl CheckoutTransaction<'_> {
                     super::guarded_refs::Change::FastForward { from, to }
                         .apply(root, branch)
                         .with_context(|| format!("Failed to fast-forward '{branch}' to origin/{branch}. If '{branch}' changed while worktree-add was running, re-run it."))?;
-                }
+                    to
+                } else {
+                    tip
+                };
                 ensure!(
-                    ref_commit(root, &reference)?.as_deref() == Some(fast_forward.unwrap_or(from)),
+                    ref_commit(root, &reference)?.as_deref() == Some(expected),
                     "The existing local branch changed before checkout"
                 );
                 return Ok(());
