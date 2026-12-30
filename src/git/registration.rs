@@ -441,25 +441,28 @@ fn module_link(path: &Path, admin: &Path, destination: &Path) -> Result<ModuleLi
     })
 }
 
+fn module_config_args<'a>(file: &'a str, query: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec![
+        "--git-dir=.",
+        "--work-tree=.",
+        "config",
+        "--file",
+        file,
+        "--includes",
+    ];
+    args.extend_from_slice(query);
+    args
+}
+
 fn check_worktree_override(dir: &Path) -> Result<()> {
     let extra = dir.join("config.worktree");
     if extra.try_exists()? {
         let configured = super::path_output(
             dir,
-            &[
-                "--git-dir",
-                ".",
-                "--work-tree",
-                ".",
-                "config",
-                "--file",
+            &module_config_args(
                 "config.worktree",
-                "--includes",
-                "--default",
-                "",
-                "--get",
-                "core.worktree",
-            ],
+                &["--default", "", "--get", "core.worktree"],
+            ),
         )
         .with_context(|| format!("Cannot inspect '{}'", extra.display()))?;
         ensure!(
@@ -469,6 +472,40 @@ fn check_worktree_override(dir: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn primary_module_checkout(dir: &Path) -> Result<Option<PathBuf>> {
+    let configured = super::path_output(
+        dir,
+        &module_config_args(
+            "config",
+            &["--path", "--default", "", "--get", "core.worktree"],
+        ),
+    )
+    .with_context(|| {
+        format!(
+            "Cannot verify primary submodule checkout for '{}'",
+            dir.display()
+        )
+    })?;
+    check_worktree_override(dir)?;
+    if !configured.as_os_str().is_empty() {
+        return Ok(Some(dir.join(configured)));
+    }
+
+    let bare = super::run(
+        dir,
+        &module_config_args(
+            "config",
+            &["--type=bool", "--default=false", "--get", "core.bare"],
+        ),
+    )?;
+    ensure!(
+        bare == "true" && !dir.join("config.worktree").try_exists()?,
+        "Cannot verify primary submodule checkout for '{}' without core.worktree. If the submodule was deinitialized, save any local work. In the submodule’s immediate parent checkout, run `git submodule update --init -- <path>` with the submodule’s checkout path relative to that parent, then retry. Otherwise use a branch name that maps to a different directory.",
+        dir.display()
+    );
+    Ok(None)
 }
 
 fn check_modules(modules: &Path, destination: &Path) -> Result<Vec<ModuleLink>> {
@@ -487,58 +524,8 @@ fn check_modules(modules: &Path, destination: &Path) -> Result<Vec<ModuleLink>> 
         let repository = crate::files::optional_symlink_metadata_with_context(&head)?
             .is_some_and(|info| info.is_file() || info.is_symlink());
         if repository {
-            let configured = super::path_output(
-                &dir,
-                &[
-                    "--git-dir",
-                    ".",
-                    "--work-tree",
-                    ".",
-                    "config",
-                    "--file",
-                    "config",
-                    "--includes",
-                    "--path",
-                    "--default",
-                    "",
-                    "--get",
-                    "core.worktree",
-                ],
-            )
-            .with_context(|| {
-                format!(
-                    "Cannot verify primary submodule checkout for '{}'",
-                    dir.display()
-                )
-            })?;
-            check_worktree_override(&dir)?;
-            if configured.as_os_str().is_empty() {
-                ensure!(
-                    super::run(
-                        &dir,
-                        &[
-                            "--git-dir=.",
-                            "--work-tree=.",
-                            "config",
-                            "--file",
-                            "config",
-                            "--includes",
-                            "--type=bool",
-                            "--default=false",
-                            "--get",
-                            "core.bare"
-                        ]
-                    )? == "true"
-                        && !dir.join("config.worktree").try_exists()?,
-                    "Cannot verify primary submodule checkout for '{}' without core.worktree. If the submodule was deinitialized, save any local work. In the submodule’s immediate parent checkout, run `git submodule update --init -- <path>` with the submodule’s checkout path relative to that parent, then retry. Otherwise use a branch name that maps to a different directory.",
-                    dir.display()
-                );
-            } else {
-                links.push(module_link(
-                    &dir.join(configured).join(".git"),
-                    &dir,
-                    destination,
-                )?);
+            if let Some(checkout) = primary_module_checkout(&dir)? {
+                links.push(module_link(&checkout.join(".git"), &dir, destination)?);
             }
             pending.push(dir.join("modules"));
             for path in Registration::directories(&dir)? {
