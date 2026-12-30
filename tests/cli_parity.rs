@@ -2179,7 +2179,16 @@ fn preview_can_copy_a_file_in_place_of_a_sparse_directory() {
 }
 
 #[test]
-fn preview_does_not_download_an_absent_skip_worktree_ignore_blob() {
+fn preview_does_not_download_missing_ignore_blob_with_default_pathspecs() {
+    assert_skip_worktree_ignore_blob_not_downloaded(&[]);
+}
+
+#[test]
+fn preview_does_not_download_missing_ignore_blob_with_literal_pathspecs() {
+    assert_skip_worktree_ignore_blob_not_downloaded(&[("GIT_LITERAL_PATHSPECS", "1")]);
+}
+
+fn assert_skip_worktree_ignore_blob_not_downloaded(env: &[(&str, &str)]) {
     let mut repo = Repo::new();
     fs::write(repo.checkout.join(".gitignore"), "sample\n").unwrap();
     repo.git(&["add", ".gitignore"]);
@@ -2208,22 +2217,18 @@ fn preview_does_not_download_an_absent_skip_worktree_ignore_blob() {
     let before = inventory();
     let blob = repo.git(&["rev-parse", "HEAD:.gitignore"]);
     assert!(!before.lines().any(|id| id == blob));
-    for literal in [false, true] {
-        let mut command = repo.cli();
-        if literal {
-            command.env("GIT_LITERAL_PATHSPECS", "1");
-        }
-        let output = command
-            .args(["topic", "--offline", "--dry-run"])
-            .output()
-            .unwrap();
-        expect_status(&output, 1);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            error.contains("Cannot preview a partial clone")
-                || error.contains("Cannot preview local files without the indexed .gitignore"),
-            "{error}"
-        );
-        assert_eq!(inventory(), before);
-    }
+    let output = repo
+        .cli()
+        .envs(env.iter().copied())
+        .args(["topic", "--offline", "--dry-run"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Cannot preview a partial clone")
+            || error.contains("Cannot preview local files without the indexed .gitignore"),
+        "{error}"
+    );
+    assert_eq!(inventory(), before);
 }
