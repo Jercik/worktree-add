@@ -100,7 +100,7 @@ impl HeldLocks<'_, '_> {
     }
 }
 
-fn verify(batch: &mut Vec<u8>, name: &std::ffi::OsStr, tip: Option<&str>) {
+fn push_verify_line(batch: &mut Vec<u8>, name: &std::ffi::OsStr, tip: Option<&str>) {
     if !batch.is_empty() {
         batch.push(b'\n');
     }
@@ -161,7 +161,7 @@ pub(super) fn with_locks(
     let mut git_locked_head = None;
     for expected in source.expected(branch) {
         let (name, tip) = expected.target();
-        verify(&mut batch, name, tip);
+        push_verify_line(&mut batch, name, tip);
         if matches!(expected, super::source::Expected::Head(_)) {
             // Git also locks HEAD when verifying its symbolic referent.
             git_locked_head = Some(dunce::canonicalize(
