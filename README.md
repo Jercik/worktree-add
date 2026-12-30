@@ -101,11 +101,13 @@ During cleanup after a failure or interruption, the tool tries to delete a branc
 
 ### Recover files after replacement or interrupted cleanup
 
-A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the staging path in the error.
+Don’t run Git in a saved checkout from staging or trash: an old `.git` file can point to the new checkout’s index. Copy only the files you need, excluding `.git`.
+
+A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the staging path in the error. Leave the staged directory in place while you copy files. Git may still have a worktree registered at that path.
 
 If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
 
-To recover from trash, move the saved directory to a separate location by hand. The trash’s restore action may put it back at the temporary staging path, which the tool normally removes, not at the original destination. Don’t run Git in the saved directory: an old `.git` file can point to the new checkout’s index. Copy the files you need without `.git`. You may be unable to restore the destination or any trashed registration to its original location.
+To recover from trash, move the saved directory to a separate location by hand before copying files. The trash’s restore action may put it back at the temporary staging path, which the tool normally removes, not at the original destination. You may be unable to restore the destination or any trashed registration to its original location.
 
 ### Check for stale locks and unfinished cleanup
 
