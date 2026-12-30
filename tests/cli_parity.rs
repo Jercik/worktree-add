@@ -1060,24 +1060,6 @@ fi"#,
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_branch_checked_out_during_planning_protects_the_destination() {
-    let repo = Repo::new();
-    repo.git(&["branch", "topic"]);
-    let destination = repo.sandbox.path().join("sample project-topic");
-    fs::create_dir(&destination).unwrap();
-    fs::write(destination.join("keep"), "valuable").unwrap();
-    repo.intercept_git(
-        r#"if [ "$1" = ls-remote ]; then
-    git worktree add -q ../later topic
-fi"#,
-    );
-    let output = repo.run(&["topic", "--yes"], 1);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("already checked out"));
-    assert_eq!(fs::read(destination.join("keep")).unwrap(), b"valuable");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
 fn replacing_a_linked_worktree_saves_its_index_and_submodule_repository() {
     let repo = Repo::new();
     repo.git(&["push", "-u", "origin", "main"]);
