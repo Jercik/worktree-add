@@ -76,10 +76,8 @@ impl Expected<'_> {
         match self {
             Self::Local(name, tip) => (name.as_ref(), *tip),
             Self::Fetched(name, tip) => (name.as_ref(), Some(tip)),
-            Self::Head(Head::Attached { reference, start }) => {
-                (reference.0.as_os_str(), Some(start))
-            }
-            Self::Head(Head::Unborn(reference)) => (reference.0.as_os_str(), None),
+            Self::Head(Head::Attached { reference, start }) => (reference.full_name(), Some(start)),
+            Self::Head(Head::Unborn(reference)) => (reference.full_name(), None),
             Self::Head(Head::Detached(start)) => (std::ffi::OsStr::new("HEAD"), Some(start)),
         }
     }

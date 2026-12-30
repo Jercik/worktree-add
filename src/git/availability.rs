@@ -139,7 +139,7 @@ pub(super) fn check_reservations(common: &Path, namespace: &Namespace<'_>) -> Re
         let Some(reference) = super::SymbolicHead::at_registration(&directory)? else {
             continue;
         };
-        let name = reference.0.as_encoded_bytes();
+        let name = reference.full_name().as_encoded_bytes();
         ensure!(
             name != namespace.reference.as_bytes(),
             "Branch '{}' is already checked out according to '{}'. Check the registration and repair its gitdir link before retrying.",

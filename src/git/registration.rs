@@ -249,7 +249,7 @@ impl Registration {
     fn capture(path: PathBuf) -> Result<Self> {
         let identity = Handle::from_path(&path)?;
         let head = match super::SymbolicHead::at_registration(&path)? {
-            Some(head) => head.0,
+            Some(head) => head.into_full_name(),
             None => super::run(
                 &path,
                 &["--git-dir=.", "rev-parse", "--verify", "HEAD^{commit}"],

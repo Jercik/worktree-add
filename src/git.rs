@@ -322,8 +322,16 @@ impl SymbolicHead {
         Ok(Self(name))
     }
 
-    fn local_branch(&self) -> Result<&str> {
+    fn full_name(&self) -> &OsStr {
+        &self.0
+    }
+
+    fn into_full_name(self) -> OsString {
         self.0
+    }
+
+    fn local_branch(&self) -> Result<&str> {
+        self.full_name()
             .to_str()
             .context("The current branch name is not UTF-8")?
             .strip_prefix("refs/heads/")
@@ -380,7 +388,9 @@ mod tests {
             assert!(SymbolicHead::parse(bytes).is_err(), "{bytes:?}");
         }
         assert_eq!(
-            SymbolicHead::parse(b"refs/heads/topic\n").unwrap().0,
+            SymbolicHead::parse(b"refs/heads/topic\n")
+                .unwrap()
+                .full_name(),
             "refs/heads/topic"
         );
     }

@@ -194,7 +194,11 @@ impl TrackingPlan {
                     return Ok(Self(writes));
                 };
                 if mode == "always" {
-                    (OsString::from("."), vec![head.0.clone()], "local")
+                    (
+                        OsString::from("."),
+                        vec![head.full_name().to_owned()],
+                        "local",
+                    )
                 } else {
                     let parent = head.local_branch()?;
                     let inherited = parse(
