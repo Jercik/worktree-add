@@ -673,7 +673,7 @@ fn an_unborn_parent_branch_reserves_its_namespace() {
 }
 
 #[test]
-fn a_concurrent_switch_after_the_final_listing_cannot_claim_a_rollback() {
+fn rollback_blocks_a_switch_to_the_branch_being_deleted_after_the_final_listing() {
     let repo = rollback_switch_fixture(
         r#"if [ "$1" = worktree ] && [ "$2" = list ]; then
     git "$@"
