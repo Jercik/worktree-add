@@ -208,7 +208,11 @@ impl InterruptRegistration {
         protected: bool,
     ) -> Self {
         let already_signalled = interrupted();
-        // The flag is set before the signal worker acquires this lock.
+        // A protected child survives the first interrupt to finish cleanup. INTERRUPT_SIGNAL
+        // is set before the worker takes this lock, so when already_signalled is
+        // true but handled is zero, the first dispatch is still pending. Skip it
+        // for unprotected handlers too: cancel() below already handles that signal,
+        // and a second call can escalate to SIGKILL.
         let mut skip_first = state.handled == 0 && (protected || already_signalled);
         let id = state.next_id;
         state.next_id = id.checked_add(1).expect("too many interrupt handlers");
