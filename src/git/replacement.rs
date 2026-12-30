@@ -1,5 +1,4 @@
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -12,12 +11,8 @@ use super::{
 use crate::check_interrupted;
 use crate::failure::with_cleanup;
 
-use super::{
-    discovery::PRUNE_ADVICE,
-    identity::{PinnedEntry, contains_path},
-};
+use super::identity::{PinnedEntry, contains_path};
 use anyhow::bail;
-use std::io::ErrorKind;
 impl Worktrees {
     pub fn replacement(&self, path: &Path) -> Result<Option<RemovalRegistration>> {
         self.check_primary(path)?;
@@ -25,17 +20,12 @@ impl Worktrees {
     }
 
     fn check_primary(&self, path: &Path) -> Result<()> {
-        if self.primary().is_none() {
-            match fs::symlink_metadata(path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("Cannot inspect '{}'", path.display()));
-                }
-                Ok(_) => bail!(
-                    "Cannot verify the main worktree; refusing replacement. Changing checkouts can change the destination. Run from the main worktree with --dry-run and check the new path before approving replacement."
-                ),
-            }
+        if self.primary().is_none()
+            && crate::files::optional_symlink_metadata_with_context(path)?.is_some()
+        {
+            bail!(
+                "Cannot verify the main worktree; refusing replacement. Changing checkouts can change the destination. Run from the main worktree with --dry-run and check the new path before approving replacement."
+            );
         }
         Ok(())
     }
@@ -124,15 +114,16 @@ impl Worktrees {
             current: path,
         } = location;
         if self.contains(original) {
-            let metadata = match fs::symlink_metadata(path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => bail!(
-                    "Registered worktree '{}' is missing. Before retrying, {PRUNE_ADVICE}",
-                    path.display()
-                ),
-                result => result.with_context(|| {
+            let metadata = crate::files::optional_symlink_metadata(path)
+                .with_context(|| {
                     format!("Cannot inspect registered worktree '{}'", path.display())
-                })?,
-            };
+                })?
+                .with_context(|| {
+                    location.missing(format!(
+                        "Worktree directory '{}' is missing",
+                        path.display()
+                    ))
+                })?;
             ensure!(
                 metadata.is_dir() && dunce::canonicalize(path)? == path,
                 "Cannot verify registered worktree path '{}'",
@@ -184,17 +175,14 @@ impl<'a> OwnedDirectory<'a> {
     }
 
     pub fn present_at(&self, path: &Path) -> Result<bool> {
-        match fs::symlink_metadata(path) {
-            Ok(info) => {
-                ensure!(
-                    info.is_dir() && Handle::from_path(path)? == self.identity,
-                    "Destination was replaced; leaving its new contents untouched"
-                );
-                Ok(true)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
-        }
+        let Some(info) = crate::files::optional_symlink_metadata_with_context(path)? else {
+            return Ok(false);
+        };
+        ensure!(
+            info.is_dir() && Handle::from_path(path)? == self.identity,
+            "Destination was replaced; leaving its new contents untouched"
+        );
+        Ok(true)
     }
 
     pub fn verify_empty(&self) -> Result<()> {
@@ -467,8 +455,8 @@ fn failed_trash_restores_the_original_only_into_a_vacant_location() {
     assert_eq!(fs::read(saved.join("keep")).unwrap(), b"valuable");
 }
 
-#[test]
-fn a_release_failure_does_not_blame_a_successful_registration_move() {
+#[cfg(test)]
+fn registered_destination() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap().join("repo");
     fs::create_dir(&root).unwrap();
@@ -490,6 +478,35 @@ fn a_release_failure_does_not_blame_a_successful_registration_move() {
     )
     .unwrap();
     super::run(&root, &["worktree", "add", "-b", "old", "../repo-topic"]).unwrap();
+    (dir, root)
+}
+
+#[test]
+fn a_missing_staged_checkout_does_not_suggest_pruning() {
+    let (dir, root) = registered_destination();
+    let original = dunce::canonicalize(dir.path().join("repo-topic")).unwrap();
+    let staged = dir.path().join("staging/repo-topic");
+    let trees = Worktrees::read(&root).unwrap();
+    let error = trees
+        .checked_registration(CheckoutLocation {
+            original: &original,
+            current: &staged,
+        })
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Worktree directory '{}' is missing while staging destination '{}'",
+            staged.display(),
+            original.display()
+        )
+    );
+}
+
+#[test]
+fn a_release_failure_does_not_blame_a_successful_registration_move() {
+    let (dir, root) = registered_destination();
     let log = crate::Logger::new(false, false);
     super::run(&root, &["remote", "add", "origin", "."]).unwrap();
     let plan = WorktreePlan::prepare(&root, "topic", false, true, &log).unwrap();

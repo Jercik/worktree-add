@@ -75,17 +75,12 @@ impl PendingTracking {
         }
         let config = config_path(root)?;
         let lock = ConfigWriter::lock_path(&config);
-        match fs::symlink_metadata(&lock) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot inspect {}", lock.display()));
-            }
-            Ok(_) => anyhow::bail!(
-                "Cannot lock {}: {} already exists",
-                config.display(),
-                lock.display()
-            ),
-        }
+        ensure!(
+            crate::files::optional_symlink_metadata_with_context(&lock)?.is_none(),
+            "Cannot lock {}: {} already exists",
+            config.display(),
+            lock.display()
+        );
         let local = plan.local(root, branch)?;
         ensure!(
             local == plan.effective(root, branch)?,

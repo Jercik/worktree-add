@@ -26,19 +26,16 @@ fn execute(cwd: &Path, line: &CommandLine) -> Result<()> {
 }
 
 fn project_file(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            let meta = if meta.is_symlink() {
-                fs::metadata(path).with_context(|| format!("Cannot resolve {}", path.display()))?
-            } else {
-                meta
-            };
-            ensure!(meta.is_file(), "Not a regular file: {}", path.display());
-            Ok(true)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
-    }
+    let Some(meta) = crate::files::optional_symlink_metadata_with_context(path)? else {
+        return Ok(false);
+    };
+    let meta = if meta.is_symlink() {
+        fs::metadata(path).with_context(|| format!("Cannot resolve {}", path.display()))?
+    } else {
+        meta
+    };
+    ensure!(meta.is_file(), "Not a regular file: {}", path.display());
+    Ok(true)
 }
 
 fn read_manifest(cwd: &Path) -> Result<Option<Map<String, Value>>> {

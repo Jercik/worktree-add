@@ -160,6 +160,19 @@ fn executable(repo: &Repo, name: &str, body: &str) {
 }
 
 #[test]
+fn a_branch_in_the_main_worktree_does_not_suggest_removal() {
+    let repo = Repo::new();
+    let output = repo.run(&["main", "--offline", "--dry-run"], 1);
+    let advice = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        advice.contains("Open the main worktree or switch to another branch there")
+            && !advice.contains("remove")
+            && !advice.contains("prune"),
+        "{advice}"
+    );
+}
+
+#[test]
 fn missing_destination_registered_on_another_branch_reports_prune_advice() {
     let repo = Repo::new();
     repo.git(&["worktree", "add", "-b", "other", "../sample project-topic"]);
@@ -167,8 +180,29 @@ fn missing_destination_registered_on_another_branch_reports_prune_advice() {
     fs::rename(&target, repo.sandbox.path().join("moved")).unwrap();
     let output = repo.run(&["topic", "--offline", "--dry-run"], 1);
     let advice = String::from_utf8_lossy(&output.stderr);
+    assert!(advice.contains("is missing"), "{advice}");
     assert!(
-        advice.contains("is missing") && advice.contains("git worktree prune --dry-run --verbose"),
+        advice.contains("Git 2.29 or newer")
+            && advice.contains("main worktree or bare repository")
+            && advice.contains(
+                "`git worktree repair <new-path>` to repair its registration. Then retry"
+            ),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("git worktree prune --dry-run --verbose"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("worktrees/<name>") && advice.contains("gitdir file"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("inspect its registration and lock instead of pruning"),
+        "{advice}"
+    );
+    assert!(
+        advice.contains("only if the preview includes this registration and every listed registration is safe to discard"),
         "{advice}"
     );
     assert!(
@@ -223,7 +257,8 @@ fn creates_a_sibling_from_a_subdirectory_and_keeps_source_edits_out_of_tracked_f
     assert!(
         advice.contains("already checked out")
             && advice.contains("git worktree prune --dry-run --verbose")
-            && advice.contains("every listed registration is safe to discard"),
+            && advice.contains("the preview includes this registration and every listed registration is safe to discard")
+            && advice.contains("open or remove it at its new location. Repair alone does not free the branch"),
         "{advice}"
     );
 }
@@ -1572,6 +1607,28 @@ fn a_branch_checked_out_during_final_tip_verification_prevents_replacement() {
         "refs/heads/topic"
     );
     assert_eq!(fs::read(target.join("keep")).unwrap(), b"valuable");
+}
+
+#[test]
+fn a_branch_in_the_main_worktree_does_not_direct_switches_to_the_metadata_parent() {
+    let repo = Repo::new();
+    let store = repo.sandbox.path().join("metadata-parent");
+    fs::create_dir(&store).unwrap();
+    repo.git(&["init", "--separate-git-dir=../metadata-parent/.git"]);
+    repo.git(&["worktree", "add", "-b", "other", "../linked"]);
+    let output = repo
+        .cli()
+        .current_dir(repo.sandbox.path().join("linked"))
+        .args(["main", "--offline", "--dry-run"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
+    let advice = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        advice.contains("Branch 'main' is already checked out in the main worktree")
+            && !advice.contains("metadata-parent"),
+        "{advice}"
+    );
 }
 
 #[test]

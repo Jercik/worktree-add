@@ -27,9 +27,8 @@ fn read_path(file: &Path, prefix: &[u8]) -> Result<PathBuf> {
 }
 
 fn read_optional_path(file: &Path, prefix: &[u8]) -> Result<Option<PathBuf>> {
-    let info = match fs::symlink_metadata(file) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        result => result.with_context(|| format!("Cannot inspect '{}'", file.display()))?,
+    let Some(info) = crate::files::optional_symlink_metadata_with_context(file)? else {
+        return Ok(None);
     };
     ensure!(info.is_file(), "Not a regular file: {}", file.display());
     let bytes = fs::read(file).with_context(|| format!("Cannot read '{}'", file.display()))?;
@@ -63,12 +62,32 @@ pub(super) struct CheckoutLocation<'a> {
     pub current: &'a Path,
 }
 
+pub(super) fn checkout_recovery(after_repair: &str) -> String {
+    format!(
+        "If the checkout moved, use Git 2.29 or newer. From the main worktree or bare repository, run `git worktree repair <new-path>` to repair its registration. {after_repair} If the registration is abandoned, check `git worktree prune --dry-run --verbose`. Match each worktrees/<name> in the preview to its checkout by reading the gitdir file in that entry under the shared Git directory. If the preview omits this worktree, inspect its registration and lock instead of pruning. Run `git worktree prune` and retry only if the preview includes this registration and every listed registration is safe to discard."
+    )
+}
+
 impl<'a> CheckoutLocation<'a> {
     pub fn at(path: &'a Path) -> Self {
         Self {
             original: path,
             current: path,
         }
+    }
+
+    fn is_staged(self) -> bool {
+        self.current != self.original
+    }
+
+    pub(super) fn missing(self, description: String) -> String {
+        if self.is_staged() {
+            return format!(
+                "{description} while staging destination '{}'",
+                self.original.display()
+            );
+        }
+        format!("{description}. {}", checkout_recovery("Then retry."))
     }
 }
 
@@ -160,19 +179,13 @@ fn exclude_nested_gitfiles(root: &Path, registration: &Path) -> Result<()> {
             if entry.file_type()?.is_dir() {
                 let child = entry.path();
                 let file = child.join(".git");
-                match fs::symlink_metadata(&file) {
-                    Err(error) if error.kind() == ErrorKind::NotFound => (),
-                    Ok(info) if info.is_dir() => (),
-                    Ok(_) => bail!(
-                        "Cannot locate the worktree registered at '{}'. Repair its gitdir link before removing a directory containing '{}'.",
-                        registration.display(),
-                        file.display()
-                    ),
-                    Err(error) => {
-                        return Err(error)
-                            .with_context(|| format!("Cannot inspect '{}'", file.display()));
-                    }
-                }
+                ensure!(
+                    crate::files::optional_symlink_metadata_with_context(&file)?
+                        .is_none_or(|info| info.is_dir()),
+                    "Cannot locate the worktree registered at '{}'. Repair its gitdir link before removing a directory containing '{}'.",
+                    registration.display(),
+                    file.display()
+                );
                 pending.push(child);
             }
         }
@@ -186,12 +199,10 @@ impl super::Worktrees {
         destination: &Path,
         current: Option<&RemovalRegistration>,
     ) -> Result<()> {
-        match fs::symlink_metadata(destination) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Ok(info) if !info.is_dir() => return Ok(()),
-            result => {
-                result.with_context(|| format!("Cannot inspect '{}'", destination.display()))?;
-            }
+        if !crate::files::optional_symlink_metadata_with_context(destination)?
+            .is_some_and(|info| info.is_dir())
+        {
+            return Ok(());
         }
         for path in Registration::directories(self.common())? {
             if current.is_some_and(|entry| entry.path() == path) || located(self, &path)? {
@@ -210,10 +221,10 @@ impl super::Worktrees {
 impl Registration {
     pub fn directories(common: &Path) -> Result<Vec<PathBuf>> {
         let entries = dunce::canonicalize(common)?.join("worktrees");
-        match fs::symlink_metadata(&entries) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-            other => ensure!(other?.is_dir(), "Not a directory: {}", entries.display()),
-        }
+        let Some(info) = crate::files::optional_symlink_metadata_with_context(&entries)? else {
+            return Ok(Vec::new());
+        };
+        ensure!(info.is_dir(), "Not a directory: {}", entries.display());
         let mut paths = Vec::new();
         for entry in fs::read_dir(entries)? {
             let entry = entry?;
@@ -315,8 +326,8 @@ impl RemovalRegistration {
 
     pub(super) fn require_checkout(&self, location: CheckoutLocation<'_>) -> Result<()> {
         let target = location.current.join(".git");
-        match fs::symlink_metadata(&target) {
-            Ok(info) => {
+        match crate::files::optional_symlink_metadata_with_context(&target)? {
+            Some(info) => {
                 ensure!(
                     info.is_file(),
                     "Expected a linked worktree at '{}'",
@@ -333,16 +344,14 @@ impl RemovalRegistration {
                     location.original.display()
                 );
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+            None => {
                 exclude_nested_gitfiles(location.current, self.path())?;
                 exclude_nested_gitfiles(self.path(), self.path())?;
-                bail!(
-                    "Missing linked worktree file '{}'. If the checkout moved, repair its registration before retrying. Only if the registration is abandoned, {}",
-                    target.display(),
-                    super::discovery::PRUNE_ADVICE
-                );
+                bail!(location.missing(format!(
+                    "Missing linked worktree file '{}'",
+                    target.display()
+                )));
             }
-            Err(error) => return Err(error.into()),
         }
         for link in &self.modules {
             link.verify(location).with_context(|| {
@@ -354,16 +363,11 @@ impl RemovalRegistration {
 
     pub fn ensure_unlocked(&self, destination: &Path) -> Result<()> {
         let lock = self.path().join("locked");
-        match fs::symlink_metadata(&lock) {
-            Ok(_) => bail!(
-                "Refusing to replace locked worktree '{}'",
-                destination.display()
-            ),
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("Cannot inspect '{}'", lock.display()));
-            }
-        }
+        ensure!(
+            crate::files::optional_symlink_metadata_with_context(&lock)?.is_none(),
+            "Refusing to replace locked worktree '{}'",
+            destination.display()
+        );
         Ok(())
     }
 }
@@ -377,9 +381,11 @@ struct ModuleLink {
 }
 
 impl ModuleLink {
-    fn verify(&self, CheckoutLocation { original, current }: CheckoutLocation<'_>) -> Result<()> {
-        let file = current.join(self.file.strip_prefix(original)?);
-        if original == current {
+    fn verify(&self, location: CheckoutLocation<'_>) -> Result<()> {
+        let file = location
+            .current
+            .join(self.file.strip_prefix(location.original)?);
+        if !location.is_staged() {
             ensure!(
                 dunce::canonicalize(&self.backlink)? == file,
                 "Unexpected submodule backlink"
@@ -396,7 +402,7 @@ impl ModuleLink {
             .context("Missing submodule checkout parent")?;
         let mut base = parent;
         let mut suffix = target.as_path();
-        if original != current {
+        if location.is_staged() {
             // Staging removed the original checkout. Resolve leading parent steps
             // there, not relative to the temporary directory.
             while let Ok(rest) = suffix.strip_prefix("..") {
@@ -469,23 +475,17 @@ fn check_modules(modules: &Path, destination: &Path) -> Result<Vec<ModuleLink>> 
     let mut links = Vec::new();
     let mut pending = vec![modules.to_owned()];
     while let Some(dir) = pending.pop() {
-        match fs::symlink_metadata(&dir) {
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            result => ensure!(
-                result?.is_dir(),
-                "Cannot verify submodule directory '{}'",
-                dir.display()
-            ),
-        }
-        let head = dir.join("HEAD");
-        let repository = match fs::symlink_metadata(&head) {
-            Err(error) if error.kind() == ErrorKind::NotFound => false,
-            result => {
-                let info =
-                    result.with_context(|| format!("Cannot inspect '{}'", head.display()))?;
-                info.is_file() || info.is_symlink()
-            }
+        let Some(info) = crate::files::optional_symlink_metadata_with_context(&dir)? else {
+            continue;
         };
+        ensure!(
+            info.is_dir(),
+            "Cannot verify submodule directory '{}'",
+            dir.display()
+        );
+        let head = dir.join("HEAD");
+        let repository = crate::files::optional_symlink_metadata_with_context(&head)?
+            .is_some_and(|info| info.is_file() || info.is_symlink());
         if repository {
             let configured = super::path_output(
                 &dir,
@@ -598,8 +598,13 @@ fn relative_registration_links_must_agree_and_identify_just_one_entry() {
         matches!(checked(&staged), Err(error) if error.to_string().contains("different registration"))
     );
     fs::remove_file(staged.join(".git")).unwrap();
-    assert!(
-        matches!(checked(&staged),Err(error) if error.to_string().contains("Missing linked worktree file"))
+    assert_eq!(
+        checked(&staged).unwrap_err().to_string(),
+        format!(
+            "Missing linked worktree file '{}' while staging destination '{}'",
+            staged.join(".git").display(),
+            path.display()
+        )
     );
 }
 

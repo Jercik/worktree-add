@@ -161,14 +161,11 @@ fn check_operations(admin: &Path, namespace: &Namespace<'_>) -> Result<()> {
     ] {
         let path = admin.join(name);
         let diagnostic = || format!("Cannot check '{}'", path.display());
-        match fs::symlink_metadata(&path) {
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            result => ensure!(
-                result.with_context(diagnostic)?.is_file(),
-                "Not a regular file: {}",
-                path.display()
-            ),
-        }
+        let Some(info) = crate::files::optional_symlink_metadata(&path).with_context(diagnostic)?
+        else {
+            continue;
+        };
+        ensure!(info.is_file(), "Not a regular file: {}", path.display());
         let contents = fs::read(&path).with_context(diagnostic)?;
         let bisect = name == "BISECT_START";
         let reserved = contents.split(|&b| b == b'\n').any(|line| {

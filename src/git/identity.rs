@@ -1,10 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use same_file::Handle;
-use std::{
-    fs,
-    io::{self, ErrorKind},
-    path::Path,
-};
+use std::{fs, io::ErrorKind, path::Path};
 pub(super) fn matches_handle(
     path: &Path,
     metadata: &std::fs::Metadata,
@@ -29,13 +25,9 @@ pub(super) struct PinnedEntry(Handle);
 
 impl PinnedEntry {
     pub(super) fn capture(path: &Path) -> Result<Option<Self>> {
-        match fs::symlink_metadata(path) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            other => Ok(Some(Self::read(
-                path,
-                &other.with_context(|| format!("Cannot inspect '{}'", path.display()))?,
-            )?)),
-        }
+        crate::files::optional_symlink_metadata_with_context(path)?
+            .map(|info| Self::read(path, &info))
+            .transpose()
     }
 
     #[cfg(unix)]
@@ -121,11 +113,10 @@ pub(super) fn contains_path(destination: &Path, candidate: &Path) -> Result<bool
     if candidate.starts_with(destination) {
         return Ok(true);
     }
-    match fs::symlink_metadata(destination) {
-        Ok(info) if info.is_dir() => (),
-        Ok(_) => return Ok(false),
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+    if !crate::files::optional_symlink_metadata_with_context(destination)?
+        .is_some_and(|info| info.is_dir())
+    {
+        return Ok(false);
     }
     let resolved = dunce::canonicalize(destination)?;
     let identity = follow_directory(destination)?;

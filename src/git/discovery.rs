@@ -6,8 +6,6 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{check_output, local_ref, os_string, path_output, protected_git_output, raw};
 
-pub(super) const PRUNE_ADVICE: &str = "check `git worktree prune --dry-run --verbose`. Run `git worktree prune` and retry only if every listed registration is safe to discard.";
-
 struct Worktree {
     path: PathBuf,
     branch: Option<Vec<u8>>,
@@ -129,6 +127,10 @@ impl Worktrees {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.entries.iter().map(|tree| tree.path.as_path())
     }
+    fn listed_main(&self) -> Option<&Path> {
+        self.entries.first().map(|tree| tree.path.as_path())
+    }
+
     pub fn primary(&self) -> Option<&Path> {
         self.primary.as_deref()
     }
@@ -145,9 +147,20 @@ impl Worktrees {
     pub fn ensure_available(&self, namespace: &super::availability::Namespace<'_>) -> Result<()> {
         let branch = namespace.branch;
         if let Some(path) = self.checked_out(branch) {
-            bail!(
-                "Branch '{branch}' is already checked out in: {}\nYou cannot add another worktree for the same branch.\nOpen that worktree instead or remove it before retrying.\nIf the path is missing, {PRUNE_ADVICE}",
+            if Some(path) == self.listed_main() {
+                bail!(
+                    "Branch '{branch}' is already checked out in the main worktree.\nYou cannot add another worktree for the same branch. Open the main worktree or switch to another branch there before retrying."
+                );
+            }
+            let conflict = format!(
+                "Branch '{branch}' is already checked out in: {}\nYou cannot add another worktree for the same branch.",
                 path.display()
+            );
+            bail!(
+                "{conflict}\nOpen that worktree instead, switch branches there or remove the linked worktree before retrying.\n{}",
+                super::registration::checkout_recovery(
+                    "Then open or remove it at its new location. Repair alone does not free the branch."
+                )
             );
         }
         for tree in &self.entries {
@@ -174,7 +187,7 @@ impl Worktrees {
         let mut name = OsString::from(
             self.primary
                 .as_deref()
-                .or_else(|| self.entries.first().map(|tree| tree.path.as_path()))
+                .or_else(|| self.listed_main())
                 .filter(|p| *p != self.common)
                 .unwrap_or(root)
                 .file_name()

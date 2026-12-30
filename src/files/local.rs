@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, bail};
 
-use super::nul_fields;
+use super::{nul_fields, optional_symlink_metadata};
 use crate::Logger;
 use crate::git::{command, command_without_lazy_fetch, protected_git_output};
 
@@ -67,14 +67,6 @@ fn native_path(bytes: &[u8]) -> Option<&Path> {
     str::from_utf8(bytes).ok().map(Path::new)
 }
 
-fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
-}
-
 fn nested_root<'a>(
     root: &Path,
     path: &'a [u8],
@@ -91,7 +83,7 @@ fn nested_root<'a>(
                 continue;
             };
             let marker = root.join(directory).join(".git");
-            let found = metadata(&marker)
+            let found = optional_symlink_metadata(&marker)
                 .with_context(|| format!("Checking {}", marker.display()))?
                 .is_some();
             known.insert(prefix.to_owned(), found);
@@ -137,7 +129,7 @@ fn check_preview_ignores(source: &Path) -> Result<()> {
             .expect("the separator is at the split");
         if let Some(file) = native_path(path) {
             let ignore = source.join(file);
-            match metadata(&ignore) {
+            match optional_symlink_metadata(&ignore) {
                 Ok(Some(_)) => continue,
                 Err(error) if error.kind() == ErrorKind::NotADirectory => continue,
                 Err(error) => {
@@ -239,7 +231,7 @@ fn copy_if_absent(source: &Path, destination: &Path, relative: &Path) -> io::Res
     let path = relative.display();
     let target = destination.join(relative);
     let skipped = || format!("Skipped {path} (path conflicts with the new checkout).");
-    if !ensure_parents(destination, relative)? || metadata(&target)?.is_some() {
+    if !ensure_parents(destination, relative)? || optional_symlink_metadata(&target)?.is_some() {
         return Ok(skipped());
     }
     match copy_entry(&source.join(relative), &target) {
@@ -258,7 +250,7 @@ fn ensure_parents(root: &Path, relative: &Path) -> io::Result<bool> {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
         }
-        match metadata(&path)? {
+        match optional_symlink_metadata(&path)? {
             Some(info) if !info.is_dir() => return Ok(false),
             None => return Ok(true),
             _ => {}
