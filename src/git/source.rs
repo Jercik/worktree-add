@@ -197,6 +197,13 @@ impl Source {
             .try_for_each(|expected| expected.verify(root, branch))
     }
 
+    fn local_as_is(tip: String) -> Self {
+        Self::Local {
+            tip,
+            fast_forward: None,
+        }
+    }
+
     pub fn resolve(
         root: &Path,
         branch: &str,
@@ -211,10 +218,7 @@ impl Source {
                 crate::check_interrupted()?;
                 if let Some(tip) = local {
                     log.warn(format!("Failed to query origin for '{branch}': {error}. Using existing local branch."));
-                    return Ok(Self::Local {
-                        tip,
-                        fast_forward: None,
-                    });
+                    return Ok(Self::local_as_is(tip));
                 }
                 log.warn(format!(
                     "Could not check whether '{branch}' exists on origin: {error}."
@@ -228,10 +232,7 @@ impl Source {
         };
         let Some(advertised) = remote else {
             if let Some(tip) = local {
-                return Ok(Self::Local {
-                    tip,
-                    fast_forward: None,
-                });
+                return Ok(Self::local_as_is(tip));
             }
             let head = Head::for_checkout(root)?;
             if !allow_stale {
@@ -248,10 +249,7 @@ impl Source {
             return Ok(if let Some(tip) = local {
                 log.plan_detail(format!("Local '{branch}' may be fast-forwarded after fetch if it is behind origin/{branch}."))?;
                 log.plan_detail("Dry run does not check local/remote divergence because it skips fetch; a real run may stop with a divergence error.")?;
-                Self::Local {
-                    tip,
-                    fast_forward: None,
-                }
+                Self::local_as_is(tip)
             } else {
                 fetch.origin(advertised)
             });
@@ -263,10 +261,7 @@ impl Source {
                 crate::check_interrupted()?;
                 if let Some(tip) = local {
                     log.warn(format!("Failed to fetch origin/{branch}: {error}. Using existing local branch (origin status unknown)."));
-                    return Ok(Self::Local {
-                        tip,
-                        fast_forward: None,
-                    });
+                    return Ok(Self::local_as_is(tip));
                 }
                 bail!(
                     "Failed to fetch origin/{branch}: {error}. Cannot proceed without a local branch.\nCheck your network/credentials and retry."
@@ -279,19 +274,13 @@ impl Source {
         let local = ref_commit(root, &local_ref(branch))?
             .context("The local branch disappeared during fetch")?;
         if local == remote {
-            return Ok(Self::Local {
-                tip: local,
-                fast_forward: None,
-            });
+            return Ok(Self::local_as_is(local));
         }
         let (ahead, behind) = match counts(root, &local, &remote) {
             Ok(counts) => counts,
             Err(error) => {
                 log.warn(format!("Failed to compare local '{branch}' with origin/{branch}: {error}. Using existing local branch as-is."));
-                return Ok(Self::Local {
-                    tip: local,
-                    fast_forward: None,
-                });
+                return Ok(Self::local_as_is(local));
             }
         };
         let fast_forward = match (ahead, behind) {
