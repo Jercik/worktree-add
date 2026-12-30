@@ -104,7 +104,7 @@ fn invalid_local_names_are_reported_together_but_skipped_directories_are_exempt(
     let output = repo.run(&["topic", "--dry-run"], 1);
     let errors = String::from_utf8(output.stderr).unwrap();
     assert!(
-        errors.contains(r#"Skipping "\376" (nested git repository)."#),
+        errors.contains(r#"Skipping "\376" (nested Git repository)."#),
         "{errors}"
     );
     assert!(errors.contains(r#"Cannot copy local files whose names are not valid UTF-8: "a\377", "b\376". Rename them, or re-run with --no-copy."#), "{errors}");

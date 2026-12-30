@@ -69,7 +69,7 @@ Running `worktree-add <branch>` from inside a repo:
 7. Copies untracked and ignored files into the new worktree unless you pass `--no-copy`. It skips some generated files and directories by name, including `node_modules`, `dist` and `.next`. Large files can still be copied.
    - If a local file conflicts with the new checkout, the tool keeps the version from the checkout. Use `--verbose` to see skipped conflicts.
    - On macOS, copies of regular files on the same APFS volume can share disk space until you edit them. If cloning fails, the tool can copy the data normally. Edits in one worktree leave the other unchanged.
-   - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. When the tool detects a nested repository, it warns on stderr, for example `Skipping sources/codex (nested git repository).`
+   - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. When the tool detects a nested repository, it warns on stderr, for example `Skipping sources/codex (nested Git repository).`
 8. Checks the new worktree’s root `package.json` and installs dependencies unless you pass `--no-setup`.
    - With no root `package.json`, setup skips installation and type generation, even if a subdirectory has a manifest.
    - `--no-setup` skips installation, Next.js type generation and detection for both. Branch handling, ordinary Git hooks and local copying are unaffected. Add `--no-copy` to skip copying too. Run any needed setup yourself afterward.
