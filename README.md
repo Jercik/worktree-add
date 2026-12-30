@@ -180,7 +180,7 @@ Choose one command to create and open the worktree for `feature/foo`:
 - **Choose apps for this run.** Repeat `--app <name>` for each app. For example, on Linux: `worktree-add feature/foo --app ghostty --app code`.
 - **Use your defaults.** The shell functions below override any exported app list. If you use one, edit its list. Otherwise, you can first export `WORKTREE_ADD_APP` as a comma-separated list of app names. Run `worktree-add feature/foo --open` (or use `-o`).
 
-The tool trims spaces, tabs and other Unicode whitespace from both ends of each name. It also trims U+FEFF but keeps U+0085 (NEXT LINE), a control character. If any `--app` names remain after trimming, the tool uses only those names. It skips names that still contain control characters without falling back to `WORKTREE_ADD_APP` or the OS default handler.
+The tool trims surrounding whitespace. If any `--app` names remain after trimming, the tool uses only those names. It skips names that still contain control characters without falling back to `WORKTREE_ADD_APP` or the OS default handler.
 
 If no names remain, a literal `--app ""` suppresses `--open`. Nonempty values that trim to an empty string, such as `--app "   "`, do not suppress it.
 
