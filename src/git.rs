@@ -174,6 +174,7 @@ fn operation(command: &Command) -> String {
             Some(arg) if arg == "-c" => {
                 args.next();
             }
+            Some(arg) if arg.as_encoded_bytes().starts_with(b"--git-dir=") => continue,
             Some(arg) => break arg.to_string_lossy(),
             None => break "command".into(),
         }
@@ -212,15 +213,20 @@ fn run(cwd: &Path, args: &[&str]) -> Result<String> {
         .to_owned())
 }
 
-fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
-    let mut git = command_without_lazy_fetch(cwd);
-    git.args(args);
-    let output = crate::process::protected_output(&mut git).context("Could not run git")?;
+fn optional_bytes(git: &mut Command) -> Result<Option<Vec<u8>>> {
+    let output = crate::process::protected_output(git).context("Could not run git")?;
     if output.status.code() == Some(1) {
         return Ok(None);
     }
+    check_output(output, &operation(git)).map(Some)
+}
+
+fn optional(cwd: &Path, args: &[&str]) -> Result<Option<String>> {
+    let Some(bytes) = optional_bytes(command_without_lazy_fetch(cwd).args(args))? else {
+        return Ok(None);
+    };
     Ok(Some(
-        String::from_utf8(check_output(output, &operation(&git))?)?
+        String::from_utf8(bytes)?
             .trim_end_matches(['\r', '\n'])
             .to_owned(),
     ))
@@ -301,14 +307,10 @@ impl SymbolicHead {
     }
 
     fn query(git: &mut Command) -> Result<Option<Self>> {
-        let output =
-            crate::process::protected_output(git.args(["symbolic-ref", "--quiet", "HEAD"]))
-                .context("Could not run git")?;
-        if output.status.code() == Some(1) {
-            return Ok(None);
-        }
-        let bytes = check_output(output, "symbolic-ref")?;
-        Self::parse(&bytes).map(Some)
+        optional_bytes(git.args(["symbolic-ref", "--quiet", "HEAD"]))?
+            .as_deref()
+            .map(Self::parse)
+            .transpose()
     }
 
     fn parse(bytes: &[u8]) -> Result<Self> {
