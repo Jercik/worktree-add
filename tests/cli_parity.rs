@@ -1,14 +1,17 @@
 use std::env;
 use std::fs;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
 
 struct Repo {
     sandbox: TempDir,
     checkout: PathBuf,
+}
+
+struct LinkedWorktree {
+    checkout: PathBuf,
+    admin: PathBuf,
 }
 
 fn expect_status(output: &Output, code: i32) {
@@ -88,8 +91,27 @@ fi
         command
     }
 
+    fn add_worktree(&self, branch: &str, path: &Path) {
+        self.git_with(|git| git.args(["worktree", "add", "-b", branch]).arg(path));
+    }
+
+    fn add_old_worktree_at_topic_destination(&self) -> LinkedWorktree {
+        let checkout = self.sandbox.path().join("sample project-topic");
+        self.add_worktree("old", &checkout);
+        let admin = PathBuf::from(self.git_at(&checkout, &["rev-parse", "--absolute-git-dir"]));
+        LinkedWorktree { checkout, admin }
+    }
+
     fn git(&self, args: &[&str]) -> String {
-        let output = self.command("git").args(args).output().unwrap();
+        self.git_with(|git| git.args(args))
+    }
+
+    fn git_at(&self, directory: &Path, args: &[&str]) -> String {
+        self.git_with(|git| git.current_dir(directory).args(args))
+    }
+
+    fn git_with(&self, configure: impl FnOnce(&mut Command) -> &mut Command) -> String {
+        let output = configure(&mut self.command("git")).output().unwrap();
         expect_status(&output, 0);
         String::from_utf8(output.stdout)
             .unwrap()
@@ -1031,62 +1053,35 @@ fn replacing_a_linked_worktree_saves_its_index_and_submodule_repository() {
         "HEAD",
         "refs/heads/main",
     ]);
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let target = repo.sandbox.path().join("sample project-topic");
-    let admin = PathBuf::from(repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]));
-    repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "submodule",
-        "add",
-        "../upstream.git",
-        "child",
-    ]);
-    let child = repo.git(&["-C", "../sample project-topic/child", "rev-parse", "HEAD"]);
-    fs::write(target.join("tracked.txt"), "staged").unwrap();
-    repo.git(&["-C", "../sample project-topic", "add", "tracked.txt"]);
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
+    repo.git_at(&checkout, &["submodule", "add", "../upstream.git", "child"]);
+    let child = repo.git_at(&checkout.join("child"), &["rev-parse", "HEAD"]);
+    fs::write(checkout.join("tracked.txt"), "staged").unwrap();
+    repo.git_at(&checkout, &["add", "tracked.txt"]);
     let index = fs::read(admin.join("index")).unwrap();
-    fs::write(target.join("tracked.txt"), "unstaged").unwrap();
+    fs::write(checkout.join("tracked.txt"), "unstaged").unwrap();
     repo.run(&["topic", "--yes", "--no-setup"], 0);
     let trash = repo.sandbox.path().join("data/Trash/files");
+    let saved_checkout = trash.join(checkout.file_name().unwrap());
     let saved = trash.join(admin.file_name().unwrap());
     assert_eq!(fs::read(saved.join("index")).unwrap(), index);
     let git_dir = saved.join("modules/child");
-    let git_dir = git_dir.to_str().unwrap();
+    let saved_git = |args: &[&str]| {
+        repo.git_with(|git| {
+            git.arg("--git-dir")
+                .arg(&git_dir)
+                .args(["--work-tree", "."])
+                .args(args)
+        })
+    };
+    assert_eq!(saved_git(&["rev-parse", "HEAD"]), child);
+    assert_eq!(saved_git(&["cat-file", "-t", &child]), "commit");
     assert_eq!(
-        repo.git(&[
-            "--git-dir",
-            git_dir,
-            "--work-tree",
-            ".",
-            "rev-parse",
-            "HEAD"
-        ]),
-        child
-    );
-    assert_eq!(
-        repo.git(&[
-            "--git-dir",
-            git_dir,
-            "--work-tree",
-            ".",
-            "cat-file",
-            "-t",
-            &child
-        ]),
-        "commit"
-    );
-    assert_eq!(
-        fs::read(trash.join("sample project-topic/tracked.txt")).unwrap(),
+        fs::read(saved_checkout.join("tracked.txt")).unwrap(),
         b"unstaged"
     );
     assert_eq!(
-        fs::read(trash.join("sample project-topic/child/tracked.txt")).unwrap(),
+        fs::read(saved_checkout.join("child/tracked.txt")).unwrap(),
         b"committed\n"
     );
 }
@@ -1095,19 +1090,13 @@ fn replacing_a_linked_worktree_saves_its_index_and_submodule_repository() {
 #[test]
 fn a_linked_worktree_with_a_missing_git_file_keeps_its_registration_in_place() {
     let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let admin = PathBuf::from(repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]));
-    fs::remove_file(repo.sandbox.path().join("sample project-topic/.git")).unwrap();
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
+    fs::remove_file(checkout.join(".git")).unwrap();
     let index = fs::read(admin.join("index")).unwrap();
     let result = repo.run(&["topic", "--yes", "--no-setup"], 1);
     assert_eq!(fs::read(admin.join("index")).unwrap(), index);
     assert_eq!(
-        fs::read(repo.sandbox.path().join("sample project-topic/tracked.txt")).unwrap(),
+        fs::read(checkout.join("tracked.txt")).unwrap(),
         b"committed\n"
     );
     let message = String::from_utf8_lossy(&result.stderr);
@@ -1152,21 +1141,21 @@ fi"#,
 #[test]
 fn a_lock_that_git_does_not_list_still_protects_the_registration() {
     let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let admin = PathBuf::from(repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]));
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
     repo.intercept_git(
         r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -d "$XDG_DATA_HOME/Trash/files" ]; then
     git "$@"
-    git worktree lock "../sample project-topic"
+    git worktree lock "$LOCK_TARGET"
     exit 0
 fi"#,
     );
-    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let output = repo
+        .cli()
+        .env("LOCK_TARGET", &checkout)
+        .args(["topic", "--yes", "--no-setup"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("locked worktree"));
     assert_eq!(
         fs::read(admin.join("HEAD")).unwrap(),
@@ -1511,26 +1500,17 @@ fn separate_metadata_does_not_make_the_primary_checkout_replaceable() {
 #[test]
 fn a_checkout_in_a_git_registration_protects_both_directories() {
     let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let admin = repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]);
-    repo.git(&[
-        "worktree",
-        "add",
-        "-b",
-        "nested",
-        &format!("{admin}/nested"),
-    ]);
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
+    let nested = admin.join("nested");
+    repo.add_worktree("nested", &nested);
     let output = repo.run(&["topic", "--dry-run"], 1);
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("registration contains a registered worktree"),
         "{output:?}"
     );
+    assert!(checkout.join(".git").is_file());
+    assert!(nested.join(".git").is_file());
 }
 
 #[cfg(target_os = "linux")]
@@ -1750,13 +1730,7 @@ fn a_stale_gitfile_without_a_registration_can_be_replaced() {
 #[test]
 fn failed_reservation_abort_after_trash_still_saves_the_registration() {
     let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let admin = PathBuf::from(repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]));
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
     let index = fs::read(admin.join("index")).unwrap();
     repo.intercept_git(
         r#"
@@ -1774,9 +1748,10 @@ fi
         "{output:?}"
     );
     let trash = repo.sandbox.path().join("data/Trash/files");
-    assert!(trash.join("sample project-topic/.git").is_file());
+    let saved_checkout = trash.join(checkout.file_name().unwrap());
+    assert!(saved_checkout.join(".git").is_file());
     assert_eq!(
-        fs::read(trash.join("sample project-topic/tracked.txt")).unwrap(),
+        fs::read(saved_checkout.join("tracked.txt")).unwrap(),
         b"committed\n"
     );
     assert_eq!(
@@ -1954,29 +1929,30 @@ fi"#,
 #[test]
 fn a_lock_created_after_the_staged_listing_restores_the_original_checkout() {
     let repo = Repo::new();
-    repo.git(&["worktree", "add", "-b", "old", "../sample project-topic"]);
-    let admin = PathBuf::from(repo.git(&[
-        "-C",
-        "../sample project-topic",
-        "rev-parse",
-        "--absolute-git-dir",
-    ]));
-    let target = repo.sandbox.path().join("sample project-topic");
-    fs::write(target.join("keep"), "local").unwrap();
-    repo.intercept_git(r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/index.lock ] && [ ! -e "../sample project-topic" ]; then
+    let LinkedWorktree { checkout, admin } = repo.add_old_worktree_at_topic_destination();
+    let gitfile = fs::read(checkout.join(".git")).unwrap();
+    fs::write(checkout.join("keep"), "local").unwrap();
+    repo.intercept_git(r#"if [ "$1" = worktree ] && [ "$2" = list ] && [ -f .git/index.lock ] && [ ! -e "$LOCK_TARGET" ]; then
     git "$@" || exit 1
-    git worktree lock "../sample project-topic"
+    git worktree lock "$LOCK_TARGET"
     exit $?
 fi"#,
     );
-    let output = repo.run(&["topic", "--yes", "--no-setup"], 1);
+    let output = repo
+        .cli()
+        .env("LOCK_TARGET", &checkout)
+        .args(["topic", "--yes", "--no-setup"])
+        .output()
+        .unwrap();
+    expect_status(&output, 1);
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         error.contains("locked worktree") && error.contains("Restored"),
         "{error}"
     );
     assert!(admin.join("locked").exists());
-    assert_eq!(fs::read(target.join("keep")).unwrap(), b"local");
+    assert_eq!(fs::read(checkout.join(".git")).unwrap(), gitfile);
+    assert_eq!(fs::read(checkout.join("keep")).unwrap(), b"local");
     assert!(!repo.sandbox.path().join("data/Trash/files").exists());
 }
 
