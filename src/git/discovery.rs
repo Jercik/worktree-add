@@ -12,6 +12,7 @@ struct Worktree {
 }
 
 pub(super) struct Worktrees {
+    root: PathBuf,
     common: PathBuf,
     primary: Option<PathBuf>,
     entries: Vec<Worktree>,
@@ -106,6 +107,7 @@ impl Worktrees {
             *first = primary.clone();
         }
         Ok(Self {
+            root: root.to_owned(),
             common,
             primary,
             entries,
@@ -171,7 +173,8 @@ impl Worktrees {
         super::availability::check_reservations(&self.common, namespace)
     }
 
-    pub fn destination(&self, root: &Path, branch: &str) -> Result<PathBuf> {
+    pub fn destination(&self, branch: &str) -> Result<PathBuf> {
+        let root = self.root.as_path();
         let mut top = root.to_owned();
         for depth in 0..=10 {
             let outer = path_output(&top, &["rev-parse", "--show-superproject-working-tree"])?;

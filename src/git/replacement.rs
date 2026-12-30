@@ -220,7 +220,7 @@ pub(super) fn inspect_destination(
     branch: &str,
 ) -> Result<(PathBuf, Option<ExistingDestination>)> {
     let worktrees = Worktrees::available(root, branch)?;
-    let path = worktrees.destination(root, branch)?;
+    let path = worktrees.destination(branch)?;
     let identity = PinnedEntry::capture(&path)?;
     let registration = worktrees.replacement(&path)?;
     ensure!(
