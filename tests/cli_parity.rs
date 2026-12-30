@@ -850,50 +850,56 @@ fn a_locked_destination_is_not_a_replacement_candidate() {
 }
 
 #[cfg(unix)]
-#[test]
-fn a_changed_head_cannot_supply_an_unchecked_start() {
-    for change in [
-        "git commit -q --allow-empty -m moved",
-        "git switch -q feature",
-    ] {
-        let repo = Repo::new();
-        repo.git(&["branch", "feature"]);
-        repo.git(&["commit", "--allow-empty", "-m", "remote tip"]);
-        repo.git(&["push", "origin", "HEAD:refs/heads/feature"]);
-        repo.git(&["reset", "--soft", "feature"]);
-        repo.git(&["push", "origin", "main"]);
-        repo.intercept_git(r#"if [ "$1" = config ] && [ "${3:-}" = branch.autoSetupMerge ] && [ ! -e "$HOME/moved" ]; then
+fn changed_head_cannot_supply_an_unchecked_start(change: &str) {
+    let repo = Repo::new();
+    repo.git(&["branch", "feature"]);
+    repo.git(&["commit", "--allow-empty", "-m", "remote tip"]);
+    repo.git(&["push", "origin", "HEAD:refs/heads/feature"]);
+    repo.git(&["reset", "--soft", "feature"]);
+    repo.git(&["push", "origin", "main"]);
+    repo.intercept_git(r#"if [ "$1" = config ] && [ "${3:-}" = branch.autoSetupMerge ] && [ ! -e "$HOME/moved" ]; then
     touch "$HOME/moved"
     CHANGE
 fi"#
-            .replace("CHANGE", change)
-            .as_str(),
-        );
-        let destination = repo.sandbox.path().join("sample project-topic");
-        let mut cli = repo.cli();
-        #[cfg(target_os = "linux")]
-        {
-            fs::create_dir(&destination).unwrap();
-            fs::write(destination.join("keep"), "valuable").unwrap();
-            cli.arg("--yes");
-        }
-        let result = cli
-            .args(["topic", "--no-setup", "--no-copy"])
-            .output()
-            .unwrap();
-        expect_status(&result, 1);
-        assert!(String::from_utf8_lossy(&result.stderr).contains("HEAD changed"));
-        assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
-        assert!(
-            !repo
-                .git(&["worktree", "list", "--porcelain"])
-                .contains("sample project-topic")
-        );
-        #[cfg(target_os = "linux")]
-        assert_eq!(fs::read(destination.join("keep")).unwrap(), b"valuable");
-        #[cfg(not(target_os = "linux"))]
-        assert!(!destination.exists());
+        .replace("CHANGE", change)
+        .as_str(),
+    );
+    let destination = repo.sandbox.path().join("sample project-topic");
+    let mut cli = repo.cli();
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir(&destination).unwrap();
+        fs::write(destination.join("keep"), "valuable").unwrap();
+        cli.arg("--yes");
     }
+    let result = cli
+        .args(["topic", "--no-setup", "--no-copy"])
+        .output()
+        .unwrap();
+    expect_status(&result, 1);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("HEAD changed"));
+    assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
+    assert!(
+        !repo
+            .git(&["worktree", "list", "--porcelain"])
+            .contains("sample project-topic")
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(fs::read(destination.join("keep")).unwrap(), b"valuable");
+    #[cfg(not(target_os = "linux"))]
+    assert!(!destination.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_commit_cannot_supply_an_unchecked_start() {
+    changed_head_cannot_supply_an_unchecked_start("git commit -q --allow-empty -m moved");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_branch_switch_cannot_supply_an_unchecked_start() {
+    changed_head_cannot_supply_an_unchecked_start("git switch -q feature");
 }
 
 #[test]
