@@ -197,6 +197,10 @@ fn assert_conditional_setup(stderr: &str) {
         "{stderr}"
     );
     assert!(
+        stderr.contains("If detection finds no manager, setup defaults to npm"),
+        "{stderr}"
+    );
+    assert!(
         stderr.contains("rush.json or detection reports Rush"),
         "{stderr}"
     );
