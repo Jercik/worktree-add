@@ -861,6 +861,7 @@ fn assert_replacement_precautions(flag: &str) {
         .unwrap();
     expect_status(&output, 0);
     let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("Git 2.18 or newer"), "{flag}: {help}");
     let (_, warnings) = help
         .split_once("Before using --yes:")
         .unwrap_or_else(|| panic!("{flag}: missing 'Before using --yes:' in {help}"));

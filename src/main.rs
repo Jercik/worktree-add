@@ -21,7 +21,7 @@ use process::{check_interrupted, interrupted};
     args_override_self = true,
     about,
     version,
-    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. To suppress --open, use --app \"\" without any named --app options.\nRequires Git; project setup also needs a package manager when package.json is present at the new worktree root."
+    after_help = "Examples:\n  worktree-add feature/login-form\n  worktree-add feature/api --app code\n  WORKTREE_ADD_APP=ghostty,code worktree-add feature/new-branch --open\n\nApp names must be trusted and cannot contain arguments. To suppress --open, use --app \"\" without any named --app options.\nRequires Git 2.18 or newer. Project setup also needs a package manager when package.json is present at the new worktree root."
 )]
 struct Options {
     /// Branch name for the worktree
