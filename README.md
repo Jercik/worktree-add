@@ -1,6 +1,6 @@
 # worktree-add
 
-Source: https://code.j4k.dev/j4k-oss/worktree-add. github.com/Jercik/worktree-add is a read-only mirror; open issues and pull requests on the Forge.
+Source: https://code.j4k.dev/j4k-oss/worktree-add. The [GitHub mirror](https://github.com/Jercik/worktree-add) is read-only. Open issues and pull requests on the Forge.
 
 Create a Git worktree for a branch, copy useful local files, install dependencies, and open it in your apps.
 
