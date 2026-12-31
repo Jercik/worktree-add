@@ -46,6 +46,7 @@ struct Options {
     no_setup: bool,
     #[arg(short, long, help = concat!(
         "Before using --yes:\n",
+        "- Use Git 2.27 or newer with files ref storage.\n",
         "- Preview with --dry-run. Different branches can share a destination.\n",
         "- Check for worktrees of other repositories at or inside it.\n",
         "  Their locks won’t prevent replacement.\n",

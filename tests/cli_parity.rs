@@ -874,6 +874,7 @@ fn assert_replacement_precautions(flag: &str) {
             "{flag}: expected {expected:?} next in {warnings}"
         );
     };
+    expect_warning("- Use Git 2.27 or newer with files ref storage.");
     expect_warning("- Preview with --dry-run. Different branches can share a destination.");
     expect_warning("- Check for worktrees of other repositories at or inside it.");
     expect_warning("Their locks won’t prevent replacement.");
