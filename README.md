@@ -78,10 +78,7 @@ Running `worktree-add <branch>` from inside a repo:
    - `--no-setup` skips installation, Next.js type generation and detection for both. Other steps run as usual, and ordinary Git hooks still apply. Add `--no-copy` to skip copying local files too. Run any needed setup yourself afterward.
    - With a root `package.json`, setup stops before installation if it can’t read that file as a JSON object. Setup uses the detected package manager. Some declarations, including the exact values `yarn@berry` and `pnpm@6`, stop setup. For an unrecognized name, detection continues with lockfiles and ancestor directories and defaults to npm if it finds no manager.
    - If detection reports Rush or finds `rush.json` in the project or an ancestor it checks during installation, pass `--no-setup`, then run `rush install` in the new worktree.
-9. After installation, runs `next typegen` only if all of the following hold:
-   - The root `package.json` has a nonempty string at `dependencies.next` or, if that entry is missing or null, at `devDependencies.next`.
-   - An `app` or `pages` directory exists at the root or under `src/`.
-   - The installed CLI’s help command succeeds and lists `typegen`.
+9. After installation, runs `next typegen` if it detects a Next.js app and confirms that the installed CLI supports the command. Use `--dry-run` to see the checks without running them.
 10. Tries to open the new worktree only on request. See [App control](#app-control).
 
 ## Requirements
