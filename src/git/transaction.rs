@@ -163,7 +163,8 @@ impl CheckoutTransaction<'_> {
                         "Fast-forwarding local '{branch}' to origin/{branch} …"
                     ));
                     super::guarded_refs::Change::FastForward { from, to }
-                        .apply(root, branch)
+                        .transaction(branch)
+                        .run(root)
                         .with_context(|| format!("Failed to fast-forward '{branch}' to origin/{branch}. If '{branch}' changed while worktree-add was running, re-run it."))?;
                     to
                 } else {
@@ -283,7 +284,9 @@ impl CreatedBranch<'_> {
                 "Keeping branch '{branch}' because its tip differs from its starting commit."
             ));
         } else {
-            super::guarded_refs::Change::Delete { start: self.start }.apply(&plan.root, branch)?;
+            super::guarded_refs::Change::Delete { start: self.start }
+                .transaction(branch)
+                .run(&plan.root)?;
             log.warn(format!(
                 "Deleted branch '{branch}', which this run created."
             ));

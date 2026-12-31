@@ -111,11 +111,7 @@ pub(super) enum Change<'a> {
 }
 
 impl Change<'_> {
-    pub fn apply(self, root: &Path, branch: &str) -> Result<()> {
-        self.transaction(branch).run(root)
-    }
-
-    fn transaction<'a>(self, branch: &'a str) -> RefTransaction<'a> {
+    pub(super) fn transaction<'a>(self, branch: &'a str) -> RefTransaction<'a> {
         let reference = local_ref(branch);
         let (reason, failure, policy, instruction) = match self {
             Self::FastForward { from, to } => (
@@ -190,7 +186,7 @@ enum Purpose<'a> {
         action: Reservation<'a>,
     },
 }
-struct RefTransaction<'a> {
+pub(super) struct RefTransaction<'a> {
     branch: &'a str,
     reason: &'static str,
     failure: String,
@@ -202,7 +198,7 @@ struct RefTransaction<'a> {
 }
 
 impl RefTransaction<'_> {
-    fn run(self, root: &Path) -> Result<()> {
+    pub(super) fn run(self, root: &Path) -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         let Self {
             branch,
