@@ -255,8 +255,8 @@ impl Source {
         }
         let remote = match fetch.execute(log) {
             Ok(tip) => tip,
-            Err(FetchError::LocalFallbackForbidden(error)) => return Err(error),
-            Err(FetchError::LocalFallbackAllowed(error)) => {
+            Err(FetchError::TrackingRef(error)) => return Err(error),
+            Err(FetchError::FetchCommand(error)) => {
                 crate::check_interrupted()?;
                 if let Some(tip) = local {
                     log.warn(format!("Failed to fetch origin/{branch}: {error}. Using existing local branch (origin status unknown)."));
@@ -451,16 +451,14 @@ fn remote_destination(name: &str) -> &str {
 }
 
 enum FetchError {
-    LocalFallbackAllowed(anyhow::Error),
-    LocalFallbackForbidden(anyhow::Error),
+    FetchCommand(anyhow::Error),
+    TrackingRef(anyhow::Error),
 }
 
 impl From<FetchError> for anyhow::Error {
     fn from(error: FetchError) -> Self {
         match error {
-            FetchError::LocalFallbackAllowed(error) | FetchError::LocalFallbackForbidden(error) => {
-                error
-            }
+            FetchError::FetchCommand(error) | FetchError::TrackingRef(error) => error,
         }
     }
 }
@@ -673,8 +671,7 @@ impl<'a> OriginFetch<'a> {
 
     fn execute(&self, log: &crate::Logger) -> Result<String, FetchError> {
         log.step(format!("Fetching origin/{} …", self.branch));
-        let before =
-            ref_commit(self.root, &self.destination).map_err(FetchError::LocalFallbackForbidden)?;
+        let before = ref_commit(self.root, &self.destination).map_err(FetchError::TrackingRef)?;
         // Git can expand even refs/heads/topic to refs/heads/refs/heads/topic.
         // Fetch objects only. Never publish a tip on the strength of that match.
         super::network(
@@ -688,9 +685,9 @@ impl<'a> OriginFetch<'a> {
                 &local_ref(self.branch),
             ],
         )
-        .map_err(FetchError::LocalFallbackAllowed)?;
+        .map_err(FetchError::FetchCommand)?;
         self.publish_verified_tip(before.as_deref())
-            .map_err(FetchError::LocalFallbackForbidden)
+            .map_err(FetchError::TrackingRef)
     }
 
     fn publish_verified_tip(&self, before: Option<&str>) -> Result<String> {
