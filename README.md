@@ -27,7 +27,9 @@ The macOS binary is not notarized. If macOS blocks it, build from source instead
 
 For a project install on those platforms, [configure the npm registry](https://code.j4k.dev/j4k-oss/npm-tools#install-a-published-tool), then run `pnpm add -D @j4k-oss/worktree-add@^3.1.0` and `pnpm exec worktree-add --version`.
 
-To build from source instead, run this from a checkout of the release you want:
+To build from source, check out the release you want. In that checkout, run `rustc --version` and compare the result with the minimum Rust version listed under `rust-version` in `Cargo.toml`. If you use rustup, it normally selects the toolchain in `rust-toolchain.toml` for you.
+
+Then install from the same directory:
 
 ```sh
 cargo install --locked --path .
