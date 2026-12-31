@@ -341,40 +341,6 @@ impl SymbolicHead {
     }
 }
 
-fn advertised_refs(bytes: &[u8]) -> impl Iterator<Item = Result<(&str, &[u8])>> {
-    bytes
-        .split(|&byte| byte == b'\n')
-        .filter(|record| !record.is_empty())
-        .map(|record| {
-            let record = record.strip_suffix(b"\r").unwrap_or(record);
-            let mut fields = record.splitn(2, |&byte| byte == b'\t');
-            let oid = fields.next().unwrap_or_default();
-            let name = fields
-                .next()
-                .filter(|name| !name.is_empty())
-                .context("Invalid git ls-remote response")?;
-            ensure!(
-                !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit),
-                "Invalid git ls-remote object ID for {}",
-                String::from_utf8_lossy(name)
-            );
-            Ok((std::str::from_utf8(oid)?, name))
-        })
-}
-
-fn origin_head(root: &Path, branch: &str) -> Result<Option<String>> {
-    let reference = local_ref(branch);
-    let bytes = network(root, &["ls-remote", "--heads", "origin", &reference])?;
-    for record in advertised_refs(&bytes) {
-        let (oid, name) = record?;
-        // ls-remote patterns match refname suffixes, even if they start with refs/heads/.
-        if name == reference.as_bytes() {
-            return Ok(Some(oid.to_owned()));
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

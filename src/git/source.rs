@@ -3,9 +3,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{
-    SymbolicHead, commit, local_ref, normalize, optional, origin_head, origin_ref, ref_commit, run,
-};
+use super::{SymbolicHead, commit, local_ref, normalize, optional, origin_ref, ref_commit, run};
 use crate::Logger;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -724,6 +722,40 @@ impl<'a> OriginFetch<'a> {
     }
 }
 
+fn advertised_refs(bytes: &[u8]) -> impl Iterator<Item = Result<(&str, &[u8])>> {
+    bytes
+        .split(|&byte| byte == b'\n')
+        .filter(|record| !record.is_empty())
+        .map(|record| {
+            let record = record.strip_suffix(b"\r").unwrap_or(record);
+            let mut fields = record.splitn(2, |&byte| byte == b'\t');
+            let oid = fields.next().unwrap_or_default();
+            let name = fields
+                .next()
+                .filter(|name| !name.is_empty())
+                .context("Invalid git ls-remote response")?;
+            ensure!(
+                !oid.is_empty() && oid.iter().all(u8::is_ascii_hexdigit),
+                "Invalid git ls-remote object ID for {}",
+                String::from_utf8_lossy(name)
+            );
+            Ok((std::str::from_utf8(oid)?, name))
+        })
+}
+
+fn origin_head(root: &Path, branch: &str) -> Result<Option<String>> {
+    let reference = local_ref(branch);
+    let bytes = super::network(root, &["ls-remote", "--heads", "origin", &reference])?;
+    for record in advertised_refs(&bytes) {
+        let (oid, name) = record?;
+        // ls-remote patterns match refname suffixes, even if they start with refs/heads/.
+        if name == reference.as_bytes() {
+            return Ok(Some(oid.to_owned()));
+        }
+    }
+    Ok(None)
+}
+
 fn reject_symbolic_destination(root: &Path, destination: &str) -> Result<()> {
     ensure!(
         optional(root, &["symbolic-ref", "--quiet", destination])?.is_none(),
@@ -735,7 +767,7 @@ fn reject_symbolic_destination(root: &Path, destination: &str) -> Result<()> {
 // Even a full source may expand to a doubled branch name if its exact ref is missing.
 fn require_distinct_source(root: &Path, source: &str, expected: &str) -> Result<()> {
     let advertised = super::network(root, &["ls-remote", "--refs", "--", "origin", source])?;
-    for record in super::advertised_refs(&advertised) {
+    for record in advertised_refs(&advertised) {
         if record?.1 == source.as_bytes() {
             return Ok(());
         }
@@ -756,7 +788,7 @@ fn verify_short_source(root: &Path, source: &str, expected: &str) -> Result<()> 
         remote_head,
     ];
     let mut found = false;
-    for record in super::advertised_refs(&advertised) {
+    for record in advertised_refs(&advertised) {
         let (_, reference) = record?;
         if reference == expected.as_bytes() {
             found = true;
