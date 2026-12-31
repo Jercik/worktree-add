@@ -362,13 +362,7 @@ fn check_start(root: &Path, new_branch: &str, head: &Head, log: &Logger) -> Resu
                     !log.dry_run,
                     "Cannot compare '{branch}' with origin/{branch} without fetching its commit. A dry run does not fetch.\nUpdate '{branch}' from origin/{branch}, then retry. To create '{new_branch}' from the current HEAD anyway, pass --allow-stale."
                 );
-                remote =
-                    OriginFetch::plan(root, branch)?
-                        .execute(log)
-                        .map_err(|error| match error {
-                            FetchError::LocalFallbackAllowed(error)
-                            | FetchError::LocalFallbackForbidden(error) => error,
-                        })?;
+                remote = OriginFetch::plan(root, branch)?.execute(log)?;
             }
             let (ahead, behind) = counts(root, local, &remote)?;
             if behind == 0 {
@@ -459,6 +453,16 @@ fn remote_destination(name: &str) -> &str {
 enum FetchError {
     LocalFallbackAllowed(anyhow::Error),
     LocalFallbackForbidden(anyhow::Error),
+}
+
+impl From<FetchError> for anyhow::Error {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::LocalFallbackAllowed(error) | FetchError::LocalFallbackForbidden(error) => {
+                error
+            }
+        }
+    }
 }
 
 enum Upstream {
