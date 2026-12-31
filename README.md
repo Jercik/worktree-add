@@ -72,7 +72,7 @@ Running `worktree-add <branch>` from inside a repo:
    - It also skips any directory that has its own `.git` (a nested clone or linked worktree, such as third-party sources under an ignored directory), so a worktree doesn't carry full copies of other repositories. When the tool detects a nested repository, it warns on stderr, for example `Skipping sources/codex (nested Git repository).`
 8. Checks the new worktree’s root `package.json` and installs dependencies unless you pass `--no-setup`.
    - With no root `package.json`, setup skips installation and type generation, even if a subdirectory has a manifest.
-   - `--no-setup` skips installation, Next.js type generation and detection for both. Branch handling, ordinary Git hooks and local copying are unaffected. Add `--no-copy` to skip copying too. Run any needed setup yourself afterward.
+   - `--no-setup` skips installation, Next.js type generation and detection for both. Other steps run as usual, and ordinary Git hooks still apply. Add `--no-copy` to skip copying local files too. Run any needed setup yourself afterward.
    - With a root `package.json`, setup stops before installation if it can’t read that file as a JSON object. Setup uses the detected package manager. Some declarations, including the exact values `yarn@berry` and `pnpm@6`, stop setup. For an unrecognized name, detection continues with lockfiles and ancestor directories and defaults to npm if it finds no manager.
    - If detection reports Rush or finds `rush.json` in the project or an ancestor it checks during installation, pass `--no-setup`, then run `rush install` in the new worktree.
 9. After installation, runs `next typegen` only if all of the following hold:
