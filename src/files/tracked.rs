@@ -53,14 +53,6 @@ fn alias_key(path: &str) -> Result<String> {
     Ok(key)
 }
 
-fn config(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(
-        String::from_utf8(protected_git_output(command(root).args(args))?)?
-            .trim_end()
-            .to_owned(),
-    )
-}
-
 fn git_input(root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     // A file lets Git write stdout before consuming all stdin, without a pipe deadlock.
     let mut buffer = tempfile::tempfile()?;
@@ -80,7 +72,7 @@ fn preserves_bytes(attribute: &[u8], value: &[u8]) -> bool {
 }
 
 fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
-    let commit = config(destination, &["rev-parse", "--verify", "HEAD"])?;
+    let commit = crate::git::run(destination, &["rev-parse", "--verify", "HEAD"])?;
     if !oid(&commit)
         || !can_seed_checkout(destination)
         || !protected_git_output(command(destination).args(["replace", "--list"]))?.is_empty()
@@ -93,7 +85,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
         (destination, "core.sparseCheckout"),
         (destination, "core.autocrlf"),
     ] {
-        if config(
+        if crate::git::run(
             root,
             &["config", "--type=bool", "--default=false", "--get", key],
         )? != "false"
@@ -101,7 +93,7 @@ fn candidates(source: &Path, destination: &Path) -> Result<Vec<Entry>> {
             return Ok(vec![]);
         }
     }
-    let eol = config(
+    let eol = crate::git::run(
         destination,
         &["config", "--default=native", "--get", "core.eol"],
     )?;

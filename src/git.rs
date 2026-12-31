@@ -206,7 +206,7 @@ fn raw<S: AsRef<OsStr>>(cwd: &Path, args: &[S]) -> Result<Output> {
         .context("Could not run git")
 }
 
-fn run(cwd: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn run(cwd: &Path, args: &[&str]) -> Result<String> {
     let output = protected_git_output(command_without_lazy_fetch(cwd).args(args))?;
     Ok(String::from_utf8(output)?
         .trim_end_matches(['\r', '\n'])
