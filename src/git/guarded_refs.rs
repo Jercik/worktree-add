@@ -81,9 +81,6 @@ pub(super) struct HeldLocks<'a, 'child> {
 }
 
 impl HeldLocks<'_, '_> {
-    pub fn check(&self) -> Result<()> {
-        self.check_with(|_| Ok(()))
-    }
     pub fn check_with(&self, check: impl FnOnce(&super::Worktrees) -> Result<()>) -> Result<()> {
         if let Some(source) = self.source {
             source.verify_start(self.root, self.namespace.branch)?;
@@ -273,7 +270,7 @@ impl RefTransaction<'_> {
                 if let Some(before) = before_check {
                     before()?;
                 }
-                reservation.check()?;
+                reservation.check_with(|_| Ok(()))?;
                 let completion = match purpose {
                     Purpose::Commit => {
                         policy.check()?;
