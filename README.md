@@ -86,7 +86,7 @@ Running `worktree-add <branch>` from inside a repo:
 
 - Git 2.18 or newer. To preview a partial clone without downloading missing objects, use Git with `--no-lazy-fetch` support. If your Git lacks that option, the preview stops. If an indexed `.gitignore` is unavailable locally, fetch the missing object or preview with `--no-copy`.
 - To replace a destination, fast-forward or delete a newly created branch during cleanup: Git 2.27 or newer and `files` ref storage. With `reftable`, the tool cannot block concurrent branch switches, so it refuses replacement and fast-forward and leaves any newly created branch for you to inspect after a failure.
-- Git 2.42 or newer to create a worktree from a current branch with no commits, even if other branches have commits. Older versions exit with an error that names the requirement.
+- Creating a worktree on an orphan branch when `HEAD` has no commit requires Git 2.42 or newer, even if other branches have commits. With older Git, `worktree-add` reports this requirement and exits. You don’t need Git 2.42 to start from a commit on a local branch or on `origin`.
 - A package manager when `package.json` is present at the new worktree root, unless you pass `--no-setup`
 - If `origin` requires authentication, configure credentials ahead of time for remote access. Git terminal prompts are disabled.
 
