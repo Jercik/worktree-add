@@ -398,7 +398,9 @@ fn preview_does_not_offer_to_replace_a_directory_blocked_by_a_symbolic_parent() 
     repo.git(&["symbolic-ref", "refs/heads/base", "refs/heads/missing"]);
     fs::create_dir(repo.sandbox.path().join("sample project-base-child")).unwrap();
     let output = repo.run(&["--yes", "--dry-run", "base/child"], 1);
-    assert!(String::from_utf8_lossy(&output.stderr).contains("symbolic local branch 'base'"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("symbolic local branch 'base'"), "{stderr}");
+    assert!(!stderr.contains("Would move"), "{stderr}");
 }
 
 #[test]
