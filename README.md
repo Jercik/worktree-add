@@ -81,42 +81,6 @@ Running `worktree-add <branch>` from inside a repo:
    - The installed CLI’s help command succeeds and lists `typegen`.
 10. Tries to open the new worktree only on request. See [App control](#app-control).
 
-## Terminal control, interruptions and failure recovery
-
-To block concurrent branch switches, `worktree-add` locks the index and `HEAD` of existing worktrees during fast-forward, branch cleanup and the move of an existing destination to trash. If another Git operation holds a lock, let it finish before retrying.
-
-On Unix, sending SIGINT or SIGTERM to `worktree-add` allows cleanup before exit (130 and 143 respectively). The first signal asks the current step to stop where it’s safe to do so. Cleanup, including deleting a branch the tool created, can continue. A second signal can force a stop, including during a blocked rollback or, on macOS, a blocked move to trash. Repeated signals can force an exit without cleanup, even if a hook left a pipe open.
-
-While another command has the terminal, Ctrl-C goes to that command and its foreground processes, not to `worktree-add`. This includes Git hooks, dependency installers and Next.js type generation. Ctrl-C can interrupt a rollback while one of its commands has the terminal. If a command handles the signal itself, `worktree-add` sees its exit code as an ordinary result and can continue instead of exiting 130. During the Yarn version and Next.js help checks, `worktree-add` keeps the terminal.
-
-Run `worktree-add` in the foreground. If a background installer stops to read the terminal, the tool ends that child job and reports an error.
-
-In a shell with job control, use Ctrl-Z to suspend a directly launched foreground command and `fg` to resume it. In a script or pipeline, press Ctrl-Z again if the prompt doesn’t return. A suspended command may need to resume before it can process a pending signal.
-
-### Cleanup after a failure or interruption
-
-If a later step fails or you interrupt the run, the tool tries to move the new worktree into a private sibling directory for removal. It checks the directory, registration and checked-out branch before and after the move. If `worktree-add` detects initialized submodules, it stops before the move and leaves the checkout and its branch in place. If cleanup stops, inspect the reported paths and `git worktree list` before retrying. Another checkout may now occupy the original path. Remove only a checkout you can identify as this run’s, after saving work in it and its submodules.
-
-During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, now points to a different commit or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
-
-### Recover files after replacement or interrupted cleanup
-
-Don’t run Git in a saved checkout in a `.worktree-add-*` directory or in trash: an old `.git` file can point to the new checkout’s index. Copy only the files you need, excluding `.git`.
-
-A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the path in the error’s `Inspect '…' for recovery` line. Leave the saved directory in place while you copy files. Git may still have a worktree registered at that path.
-
-If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
-
-To recover from trash, move the saved directory to a separate location by hand before copying files. The trash’s restore action may put it back at the temporary path instead of the original destination. The tool normally removes the temporary directory. You may be unable to restore the destination or any trashed registration to its original location.
-
-### Check for stale locks and unfinished cleanup
-
-A forced exit can leave Git lock files behind. Remove only the stale lock named in the error, and only after checking that no Git or `worktree-add` process is using it.
-
-If Git never confirmed creating a branch, inspect `git branch --list` before retrying. The tool leaves branches of uncertain ownership untouched.
-
-If `git worktree add` fails, including in a checkout hook, inspect `git worktree list` and the destination before retrying. The tool leaves any checkout there because another process may have created it.
-
 ## Requirements
 
 - Git 2.18 or newer. To preview a partial clone without downloading missing objects, use Git with `--no-lazy-fetch` support. If your Git lacks that option, the preview stops. If an indexed `.gitignore` is unavailable locally, fetch the missing object or preview with `--no-copy`.
@@ -212,6 +176,42 @@ end
 ```
 
 Start a new shell to load the function.
+
+## Terminal control, interruptions and failure recovery
+
+To block concurrent branch switches, `worktree-add` locks the index and `HEAD` of existing worktrees during fast-forward, branch cleanup and the move of an existing destination to trash. If another Git operation holds a lock, let it finish before retrying.
+
+On Unix, sending SIGINT or SIGTERM to `worktree-add` allows cleanup before exit (130 and 143 respectively). The first signal asks the current step to stop where it’s safe to do so. Cleanup, including deleting a branch the tool created, can continue. A second signal can force a stop, including during a blocked rollback or, on macOS, a blocked move to trash. Repeated signals can force an exit without cleanup, even if a hook left a pipe open.
+
+While another command has the terminal, Ctrl-C goes to that command and its foreground processes, not to `worktree-add`. This includes Git hooks, dependency installers and Next.js type generation. Ctrl-C can interrupt a rollback while one of its commands has the terminal. If a command handles the signal itself, `worktree-add` sees its exit code as an ordinary result and can continue instead of exiting 130. During the Yarn version and Next.js help checks, `worktree-add` keeps the terminal.
+
+Run `worktree-add` in the foreground. If a background installer stops to read the terminal, the tool ends that child job and reports an error.
+
+In a shell with job control, use Ctrl-Z to suspend a directly launched foreground command and `fg` to resume it. In a script or pipeline, press Ctrl-Z again if the prompt doesn’t return. A suspended command may need to resume before it can process a pending signal.
+
+### Cleanup after a failure or interruption
+
+If a later step fails or you interrupt the run, the tool tries to move the new worktree into a private sibling directory for removal. It checks the directory, registration and checked-out branch before and after the move. If `worktree-add` detects initialized submodules, it stops before the move and leaves the checkout and its branch in place. If cleanup stops, inspect the reported paths and `git worktree list` before retrying. Another checkout may now occupy the original path. Remove only a checkout you can identify as this run’s, after saving work in it and its submodules.
+
+During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, now points to a different commit or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
+
+### Recover files after replacement or interrupted cleanup
+
+Don’t run Git in a saved checkout in a `.worktree-add-*` directory or in trash: an old `.git` file can point to the new checkout’s index. Copy only the files you need, excluding `.git`.
+
+A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the path in the error’s `Inspect '…' for recovery` line. Leave the saved directory in place while you copy files. Git may still have a worktree registered at that path.
+
+If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
+
+To recover from trash, move the saved directory to a separate location by hand before copying files. The trash’s restore action may put it back at the temporary path instead of the original destination. The tool normally removes the temporary directory. You may be unable to restore the destination or any trashed registration to its original location.
+
+### Check for stale locks and unfinished cleanup
+
+A forced exit can leave Git lock files behind. Remove only the stale lock named in the error, and only after checking that no Git or `worktree-add` process is using it.
+
+If Git never confirmed creating a branch, inspect `git branch --list` before retrying. The tool leaves branches of uncertain ownership untouched.
+
+If `git worktree add` fails, including in a checkout hook, inspect `git worktree list` and the destination before retrying. The tool leaves any checkout there because another process may have created it.
 
 ## After a stable release
 
