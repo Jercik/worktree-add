@@ -55,7 +55,8 @@ Running `worktree-add <branch>` from inside a repo:
 5. If the destination exists, the tool stops unless you approve moving it to the system trash.
    - In a non-bare repository without a shared `core.worktree` setting, running from a linked worktree never replaces an existing destination. Run from the main checkout instead. This can change the destination path.
    - Back up staged changes outside the destination before replacing a linked worktree. For one registered with this repository, the tool moves the directory and the Git registration to trash separately. The registration includes the index and can include submodule data. For a worktree from another repository, only the directory goes to trash. Its registration stays in the other repository, where Git can prune it.
-   - The tool first moves the destination into a private temporary directory beside it, then moves it to trash. Trash receives the temporary path, not the original one. The tool prints both paths. On macOS and Linux, if the move to trash fails, the tool tries to put the destination back without overwriting anything. If that fails too, see [Recover files after replacement or interrupted cleanup](#recover-files-after-replacement-or-interrupted-cleanup) before opening the saved directory.
+   - The tool first moves the destination into a private temporary directory beside it, then moves it to trash. Trash receives the temporary path, not the original one. The tool prints both paths. If you need files from trash, see [Recover files after replacement or interrupted cleanup](#recover-files-after-replacement-or-interrupted-cleanup) before restoring anything.
+   - On macOS and Linux, if the move to trash fails, the tool tries to put the destination back without overwriting anything. If that fails too, see [Recover files after replacement or interrupted cleanup](#recover-files-after-replacement-or-interrupted-cleanup) before opening the saved directory.
    - If this repository lists the destination as a linked worktree but its `.git` file is missing, the tool stops even if the directory is empty. A moved checkout can still use the old index. Repair the registration of any moved checkout. Only prune registrations you’ve confirmed are abandoned.
    - If Git can’t locate a linked worktree, the tool checks for nested `.git` files before replacing a directory or rolling back a checkout. If it finds one, it stops. Repair the registration before retrying.
    - Check for nested checkouts from unrelated repositories before approving a replacement. They can move to trash with their parent directory. If this repository has locked the destination, unlock it only after confirming replacement is safe. A lock in another repository won’t stop this tool from moving the directory to trash.
@@ -195,15 +196,11 @@ If a later step fails or you interrupt the run, the tool tries to move the new w
 
 During cleanup after a failure or interruption, the tool tries to delete a branch it created from `HEAD` or `origin/<branch>` if it still points at its starting commit. It keeps a branch that existed before the run, now points to a different commit or is checked out or reserved by an operation elsewhere. Cleanup does not undo a fast-forward. After deleting the branch, cleanup can restore a previous tracking value if the current value still matches the planned write, even if the post-write check failed.
 
-### Recover files after replacement or interrupted cleanup
+### Find a saved directory after an interruption
 
-Don’t run Git in a saved checkout in a `.worktree-add-*` directory or in trash: an old `.git` file can point to the new checkout’s index. Copy only the files you need, excluding `.git`.
-
-A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the path in the error’s `Inspect '…' for recovery` line. Leave the saved directory in place while you copy files. Git may still have a worktree registered at that path.
+A forced exit can leave the old destination or the new checkout in a hidden `.worktree-add-*` directory beside the destination. If automatic recovery fails, check the path in the error’s `Inspect '…' for recovery` line. Before opening a saved directory, see [Recover files after replacement or interrupted cleanup](#recover-files-after-replacement-or-interrupted-cleanup).
 
 If replacement of a linked worktree registered here stopped after moving the directory, check its Git registration before restoring or retrying. It may still hold the index and submodule data.
-
-To recover from trash, move the saved directory to a separate location by hand before copying files. The trash’s restore action may put it back at the temporary path instead of the original destination. The tool normally removes the temporary directory. You may be unable to restore the destination or any trashed registration to its original location.
 
 ### Check for stale locks and unfinished cleanup
 
@@ -212,6 +209,14 @@ A forced exit can leave Git lock files behind. Remove only the stale lock named 
 If Git never confirmed creating a branch, inspect `git branch --list` before retrying. The tool leaves branches of uncertain ownership untouched.
 
 If `git worktree add` fails, including in a checkout hook, inspect `git worktree list` and the destination before retrying. The tool leaves any checkout there because another process may have created it.
+
+## Recover files after replacement or interrupted cleanup
+
+Don’t run Git in a saved checkout in a `.worktree-add-*` directory or in trash: an old `.git` file can point to the new checkout’s index. Copy only the files you need, excluding `.git`.
+
+If the saved directory is still beside the destination, leave it in place while you copy files. Git may still have a worktree registered at that path.
+
+To recover from trash, move the saved directory to a separate location by hand before copying files. The trash’s restore action may put it back at the temporary path instead of the original destination. The tool normally removes the temporary directory. You may be unable to restore the destination or any trashed registration to its original location.
 
 ## After a stable release
 
