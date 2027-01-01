@@ -130,12 +130,13 @@ fn check_preview_ignores(source: &Path) -> Result<()> {
         if let Some(file) = native_path(path) {
             let ignore = source.join(file);
             match optional_symlink_metadata(&ignore) {
-                Ok(Some(_)) => continue,
+                // Git does not follow a .gitignore symlink; it reads the indexed blob instead.
+                Ok(Some(info)) if !info.is_symlink() => continue,
                 Err(error) if error.kind() == ErrorKind::NotADirectory => continue,
                 Err(error) => {
                     return Err(error).with_context(|| format!("Checking {}", ignore.display()));
                 }
-                Ok(None) => (),
+                Ok(_) => (),
             }
         }
         let oid = str::from_utf8(header)?

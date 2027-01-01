@@ -2204,6 +2204,37 @@ fn preview_does_not_download_missing_ignore_blob_with_literal_pathspecs() {
     assert_skip_worktree_ignore_blob_not_downloaded(&[("GIT_LITERAL_PATHSPECS", "1")]);
 }
 
+// Not a partial clone: older Git stops those at the preflight, before the ignore check.
+#[cfg(unix)]
+#[test]
+fn preview_reports_a_missing_ignore_blob_hidden_by_a_symlink() {
+    let repo = Repo::new();
+    let ignore = repo.checkout.join(".gitignore");
+    fs::write(&ignore, "sample\n").unwrap();
+    repo.git(&["add", ".gitignore"]);
+    repo.git(&["commit", "-m", "ignore"]);
+    repo.git(&["update-index", "--skip-worktree", ".gitignore"]);
+    repo.git(&["branch", "topic"]);
+    fs::remove_file(&ignore).unwrap();
+    std::os::unix::fs::symlink("missing", &ignore).unwrap();
+    let blob = repo.git(&["rev-parse", "HEAD:.gitignore"]);
+    let (directory, file) = blob.split_at(2);
+    fs::remove_file(
+        repo.checkout
+            .join(".git/objects")
+            .join(directory)
+            .join(file),
+    )
+    .unwrap();
+    fs::write(repo.checkout.join("sample"), "local").unwrap();
+    let output = repo.run(&["topic", "--offline", "--dry-run"], 1);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("Cannot preview local files without the indexed .gitignore"),
+        "{error}"
+    );
+}
+
 fn assert_skip_worktree_ignore_blob_not_downloaded(env: &[(&str, &str)]) {
     let mut repo = Repo::new();
     fs::write(repo.checkout.join(".gitignore"), "sample\n").unwrap();
