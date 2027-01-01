@@ -473,25 +473,39 @@ enum Upstream {
 
 impl Upstream {
     fn missing_mapping(self, root: &Path, branch: &str) -> anyhow::Error {
+        let expected = local_ref(branch);
+        let destination = origin_ref(branch);
         let problem = format!(
-            "remote.origin.fetch does not map {} to {}; cannot fetch and compare origin/{branch}",
-            local_ref(branch),
-            origin_ref(branch)
+            "remote.origin.fetch does not map {expected} to {destination}; cannot fetch and compare origin/{branch}"
         );
-        let gap = match self {
-            Self::EmptyDestination => MappingGap::EmptyDestination,
+        let explicit_mapping = || format!("+{expected}:{destination}");
+        let warning = || {
+            format!(
+                "a later push to origin can publish {destination}. For a push mirror, add this mapping only if you intend to publish that ref."
+            )
+        };
+        let advice = match self {
+            Self::EmptyDestination => {
+                let mapping = explicit_mapping().replace('"', "\\\"");
+                format!(
+                    "If remote.origin.mirror is enabled, {} Run `git config --show-origin --get-all remote.origin.fetch` to find the first entry matching {expected} with an empty destination. In the file that defines it, put this line in the [remote \"origin\"] section before that entry so Git can resolve the upstream:\n    fetch = \"{mapping}\"",
+                    warning()
+                )
+            }
             Self::Unmapped | Self::Ref(_) => match push_mirror(root) {
-                Ok(mirror) => MappingGap::Absent { mirror },
+                Ok(true) => format!(
+                    "remote.origin.mirror is enabled, so {} Replace <mapping> with {}. Quote the whole mapping so your shell passes it as one literal argument. Then run `git config --local --add remote.origin.fetch <mapping>`.",
+                    warning(),
+                    explicit_mapping()
+                ),
+                Ok(false) => format!(
+                    "To add the mapping, replace <branch> with {branch}. Quote the name so your shell passes it as one literal argument. Then run `git remote set-branches --add origin <branch>`."
+                ),
                 Err(error) => return error.context(problem),
             },
         };
-        anyhow::anyhow!("{problem}. {}", gap.advice(branch))
+        anyhow::anyhow!("{problem}. {advice}")
     }
-}
-
-enum MappingGap {
-    EmptyDestination,
-    Absent { mirror: bool },
 }
 
 fn push_mirror(root: &Path) -> Result<bool> {
@@ -504,41 +518,11 @@ fn push_mirror(root: &Path) -> Result<bool> {
         .context("Cannot read remote.origin.mirror as a boolean")
 }
 
-impl MappingGap {
-    fn advice(self, branch: &str) -> String {
-        let expected = local_ref(branch);
-        let destination = origin_ref(branch);
-        let explicit_mapping = || format!("+{expected}:{destination}");
-        let warning = || {
-            format!(
-                "a later push to origin can publish {destination}. For a push mirror, add this mapping only if you intend to publish that ref."
-            )
-        };
-        match self {
-            Self::EmptyDestination => {
-                let mapping = explicit_mapping().replace('"', "\\\"");
-                format!(
-                    "If remote.origin.mirror is enabled, {} Run `git config --show-origin --get-all remote.origin.fetch` to find the first entry matching {expected} with an empty destination. In the file that defines it, put this line in the [remote \"origin\"] section before that entry so Git can resolve the upstream:\n    fetch = \"{mapping}\"",
-                    warning()
-                )
-            }
-            Self::Absent { mirror: true } => format!(
-                "remote.origin.mirror is enabled, so {} Replace <mapping> with {}. Quote the whole mapping so your shell passes it as one literal argument. Then run `git config --local --add remote.origin.fetch <mapping>`.",
-                warning(),
-                explicit_mapping()
-            ),
-            Self::Absent { mirror: false } => format!(
-                "To add the mapping, replace <branch> with {branch}. Quote the name so your shell passes it as one literal argument. Then run `git remote set-branches --add origin <branch>`."
-            ),
-        }
-    }
-}
-
 #[test]
 fn the_inserted_fetch_line_quotes_config_comments_and_embedded_quotes() {
-    let advice = MappingGap::EmptyDestination.advice("topic#1\"x");
+    let error = Upstream::EmptyDestination.missing_mapping(Path::new("."), "topic#1\"x");
     assert_eq!(
-        advice.lines().last(),
+        error.to_string().lines().last(),
         Some(r#"    fetch = "+refs/heads/topic#1\"x:refs/remotes/origin/topic#1\"x""#)
     );
 }
