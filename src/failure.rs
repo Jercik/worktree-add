@@ -63,19 +63,16 @@ pub(crate) fn diagnostic_without(
     error
         .chain()
         .filter_map(|cause| {
-            if omit(cause) {
-                return None;
-            }
-            let inner = cause
+            let cause: &(dyn std::error::Error + 'static) = match cause
                 .downcast_ref::<std::io::Error>()
-                .and_then(std::io::Error::get_ref);
-            if inner.is_some_and(|payload| omit(payload)) {
-                return None;
-            }
-            let cause: &(dyn std::error::Error + 'static) = match inner {
+                .and_then(std::io::Error::get_ref)
+            {
                 Some(payload) => payload,
                 None => cause,
             };
+            if omit(cause) {
+                return None;
+            }
             Some(match cause.downcast_ref::<Failure>() {
                 Some(failure) => failure.message(|part| diagnostic_without(part, omit)),
                 None => cause.to_string(),
