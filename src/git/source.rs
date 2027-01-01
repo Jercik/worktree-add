@@ -543,20 +543,6 @@ fn the_inserted_fetch_line_quotes_config_comments_and_embedded_quotes() {
     );
 }
 
-#[test]
-fn a_failed_mirror_lookup_keeps_the_missing_mapping_and_the_cause() {
-    let directory = tempfile::tempdir().unwrap();
-    let error = Upstream::Unmapped.missing_mapping(&directory.path().join("missing"), "topic");
-    assert_eq!(
-        error.to_string(),
-        "remote.origin.fetch does not map refs/heads/topic to refs/remotes/origin/topic; cannot fetch and compare origin/topic"
-    );
-    assert_eq!(
-        error.chain().nth(1).unwrap().to_string(),
-        "Could not run git"
-    );
-}
-
 struct OriginFetch<'a> {
     root: &'a Path,
     branch: &'a str,

@@ -1129,6 +1129,29 @@ fn missing_mapping_explains_how_to_fetch_an_existing_branch() {
 }
 
 #[test]
+fn a_failed_mirror_lookup_keeps_the_missing_mapping_and_the_cause() {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["config", "--unset-all", "remote.origin.fetch"]);
+    repo.intercept_git(
+        r#"if [ "$1" = config ] && [ "${4:-}" = remote.origin.mirror ]; then
+    echo 'injected mirror lookup failure' >&2
+    exit 128
+fi"#,
+    );
+    let output = repo.run(&["topic", "--dry-run"], 1);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    for expected in [
+        "remote.origin.fetch",
+        "refs/heads/topic",
+        "refs/remotes/origin/topic",
+        "injected mirror lookup failure",
+    ] {
+        assert!(diagnostics.contains(expected), "{diagnostics}");
+    }
+}
+
+#[test]
 fn a_linked_checkout_refuses_to_replace_a_dangling_symlink() {
     let repo = Repo::new();
     repo.git(&["worktree", "add", "-b", "other", "../linked"]);
