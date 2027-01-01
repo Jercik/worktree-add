@@ -509,13 +509,8 @@ impl Upstream {
 }
 
 fn push_mirror(root: &Path) -> Result<bool> {
-    let Some(value) = optional(root, &["config", "--bool", "--get", "remote.origin.mirror"])?
-    else {
-        return Ok(false);
-    };
-    value
-        .parse()
-        .context("Cannot read remote.origin.mirror as a boolean")
+    let value = optional(root, &["config", "--bool", "--get", "remote.origin.mirror"])?;
+    Ok(value.as_deref() == Some("true"))
 }
 
 #[test]
