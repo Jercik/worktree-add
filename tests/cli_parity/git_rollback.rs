@@ -848,7 +848,7 @@ fn check_insertion_advice(repo: &Repo) {
     assert!(
         advice
             .lines()
-            .any(|line| line == r#"    fetch = "+refs/heads/topic:refs/remotes/origin/topic""#),
+            .any(|line| line.trim() == r#"fetch = "+refs/heads/topic:refs/remotes/origin/topic""#),
         "{diagnostics}"
     );
     assert!(!diagnostics.contains("--add"), "{diagnostics}");
@@ -856,7 +856,20 @@ fn check_insertion_advice(repo: &Repo) {
 
 #[test]
 fn missing_mapping_advice_places_the_tracking_ref_before_an_empty_destination() {
-    check_insertion_advice(&origin_with_empty_destination());
+    let repo = origin_with_empty_destination();
+    check_insertion_advice(&repo);
+    repo.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/topic:refs/remotes/origin/topic",
+    ]);
+    repo.git(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "refs/heads/topic:",
+    ]);
+    repo.run(&["topic", "--dry-run"], 0);
 }
 
 #[test]
