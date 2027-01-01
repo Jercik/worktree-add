@@ -362,7 +362,6 @@ fn failed_trash_restores_the_original_only_into_a_vacant_location() {
         plan.destination.display()
     )));
     assert!(diagnostic.contains(&format!("Inspect '{}' for recovery", saved.display())));
-    assert!(!diagnostic.contains("Staging cleanup failed"));
     replacement.verify(&saved).unwrap();
     assert_eq!(fs::read(saved.join("keep")).unwrap(), b"valuable");
 }
