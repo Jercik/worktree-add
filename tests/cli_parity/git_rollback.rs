@@ -815,10 +815,15 @@ fn origin_with_empty_destination() -> Repo {
 }
 
 fn after_mirror_warning(diagnostics: &str) -> &str {
-    diagnostics
-        .split_once("a later push to origin can publish refs/remotes/origin/topic")
-        .unwrap_or_else(|| panic!("Missing mirror warning: {diagnostics}"))
-        .1
+    let (warning, advice) = diagnostics
+        .split_once("only if you intend to publish")
+        .unwrap_or_else(|| panic!("Missing mirror publication condition: {diagnostics}"));
+    assert!(warning.contains("push to origin"), "{diagnostics}");
+    assert!(
+        warning.contains("publish refs/remotes/origin/topic"),
+        "{diagnostics}"
+    );
+    advice
 }
 
 fn check_insertion_advice(repo: &Repo) {
@@ -1087,7 +1092,7 @@ fn a_push_mirror_needs_an_explicit_fetch_mapping() {
     let diagnostics = String::from_utf8_lossy(&result.stderr);
     let mapping = "+refs/heads/topic:refs/remotes/origin/topic";
     assert!(
-        diagnostics.contains("remote.origin.mirror is enabled, so"),
+        diagnostics.contains("remote.origin.mirror is enabled"),
         "{diagnostics}"
     );
     let advice = after_mirror_warning(&diagnostics);
