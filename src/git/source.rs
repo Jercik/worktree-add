@@ -255,7 +255,7 @@ impl Source {
         }
         let remote = match fetch.execute(log) {
             Ok(tip) => tip,
-            Err(FetchError::TrackingRef(error)) => return Err(error),
+            Err(FetchError::TipVerificationOrTrackingRef(error)) => return Err(error),
             Err(FetchError::FetchCommand(error)) => {
                 crate::check_interrupted()?;
                 if let Some(tip) = local {
@@ -452,13 +452,15 @@ fn remote_destination(name: &str) -> &str {
 
 enum FetchError {
     FetchCommand(anyhow::Error),
-    TrackingRef(anyhow::Error),
+    TipVerificationOrTrackingRef(anyhow::Error),
 }
 
 impl From<FetchError> for anyhow::Error {
     fn from(error: FetchError) -> Self {
         match error {
-            FetchError::FetchCommand(error) | FetchError::TrackingRef(error) => error,
+            FetchError::FetchCommand(error) | FetchError::TipVerificationOrTrackingRef(error) => {
+                error
+            }
         }
     }
 }
@@ -671,7 +673,8 @@ impl<'a> OriginFetch<'a> {
 
     fn execute(&self, log: &crate::Logger) -> Result<String, FetchError> {
         log.step(format!("Fetching origin/{} …", self.branch));
-        let before = ref_commit(self.root, &self.destination).map_err(FetchError::TrackingRef)?;
+        let before = ref_commit(self.root, &self.destination)
+            .map_err(FetchError::TipVerificationOrTrackingRef)?;
         // Git can expand even refs/heads/topic to refs/heads/refs/heads/topic.
         // Fetch objects only. Never publish a tip on the strength of that match.
         super::network(
@@ -687,7 +690,7 @@ impl<'a> OriginFetch<'a> {
         )
         .map_err(FetchError::FetchCommand)?;
         self.publish_verified_tip(before.as_deref())
-            .map_err(FetchError::TrackingRef)
+            .map_err(FetchError::TipVerificationOrTrackingRef)
     }
 
     fn publish_verified_tip(&self, before: Option<&str>) -> Result<String> {
