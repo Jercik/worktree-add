@@ -2039,24 +2039,22 @@ fn preview_keeps_missing_promisor_objects_out_of_a_partial_clone() {
     verify_missing();
     let result = repo.run(&["topic", "--dry-run"], 1);
     let diagnostic = String::from_utf8_lossy(&result.stderr);
-    if repo
+    let supports_no_lazy_fetch = repo
         .command("git")
         .args(["--no-lazy-fetch", "--version"])
         .output()
         .unwrap()
         .status
-        .success()
-    {
-        assert!(
-            diagnostic.contains("Cannot compare 'main' with origin/main without fetching"),
-            "{diagnostic}"
-        );
-    } else {
-        assert!(
-            diagnostic.contains("Cannot preview a partial clone"),
-            "{diagnostic}"
-        );
-    }
+        .success();
+    let observed = (
+        supports_no_lazy_fetch,
+        diagnostic.contains("Cannot compare 'main' with origin/main without fetching"),
+        diagnostic.contains("Cannot preview a partial clone"),
+    );
+    assert!(
+        matches!(observed, (true, true, false) | (false, false, true)),
+        "(Git supports --no-lazy-fetch, comparison refusal, older-Git refusal) = {observed:?}\n{diagnostic}"
+    );
     verify_missing();
 }
 
