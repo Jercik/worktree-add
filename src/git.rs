@@ -342,6 +342,26 @@ impl SymbolicHead {
 }
 
 #[cfg(test)]
+fn create_base_commit(root: &Path) {
+    run(
+        root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    )
+    .unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

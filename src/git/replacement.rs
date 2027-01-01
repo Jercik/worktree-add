@@ -373,22 +373,7 @@ fn registered_destination() -> (tempfile::TempDir, PathBuf) {
     let root = dir.path().canonicalize().unwrap().join("repo");
     fs::create_dir(&root).unwrap();
     super::run(&root, &["init", "-b", "main", "--template="]).unwrap();
-    super::run(
-        &root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    )
-    .unwrap();
+    super::create_base_commit(&root);
     super::run(&root, &["worktree", "add", "-b", "old", "../repo-topic"]).unwrap();
     (dir, root)
 }

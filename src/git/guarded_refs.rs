@@ -316,26 +316,6 @@ fn dangling_symbolic_refs_can_block_both_sides_of_a_namespace() {
     assert!(reserve("base/child").is_err());
 }
 
-#[cfg(test)]
-fn create_base_commit(root: &Path) {
-    super::run(
-        root,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ],
-    )
-    .unwrap();
-}
-
 #[test]
 fn reservations_lock_unborn_symbolic_and_detached_heads() {
     let temp = tempfile::tempdir().unwrap();
@@ -363,7 +343,7 @@ fn reservations_lock_unborn_symbolic_and_detached_heads() {
         assert!(!root.join(".git/HEAD.lock").exists());
     };
     check();
-    create_base_commit(&root);
+    super::create_base_commit(&root);
     check();
     super::run(&root, &["checkout", "--detach"]).unwrap();
     check();
@@ -374,7 +354,7 @@ fn a_new_checkout_during_a_prepared_deletion_keeps_the_branch() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     super::run(&root, &["init", "-b", "main", "--template="]).unwrap();
-    create_base_commit(&root);
+    super::create_base_commit(&root);
     super::run(&root, &["branch", "topic"]).unwrap();
     let start = super::run(&root, &["rev-parse", "HEAD"]).unwrap();
     let mut transaction = Change::Delete { start: &start }.transaction("topic");
