@@ -435,12 +435,19 @@ fn map_ref<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
     }
 }
 
-fn branch_match<'a>(pattern: &str, reference: &'a str) -> Option<&'a str> {
-    map_ref(pattern, reference).or_else(|| {
-        (reference.strip_prefix("refs/") == Some(pattern)
-            || reference.strip_prefix("refs/heads/") == Some(pattern))
-        .then_some("")
-    })
+#[derive(PartialEq, Eq)]
+enum MatchKind {
+    Full,
+    Short,
+}
+
+fn branch_match<'a>(pattern: &str, reference: &'a str) -> Option<(&'a str, MatchKind)> {
+    if let Some(part) = map_ref(pattern, reference) {
+        return Some((part, MatchKind::Full));
+    }
+    (reference.strip_prefix("refs/") == Some(pattern)
+        || reference.strip_prefix("refs/heads/") == Some(pattern))
+    .then_some(("", MatchKind::Short))
 }
 
 // Fetch expands remotes/... to refs/remotes/...; %(upstream) preserves the spelling.
@@ -473,6 +480,21 @@ enum Upstream {
 }
 
 impl Upstream {
+    fn record(&mut self, mapped: &str, destination: &str) {
+        match self {
+            Self::Unmapped => {
+                *self = if mapped.is_empty() {
+                    Self::EmptyDestination
+                } else if mapped == destination {
+                    Self::Exact
+                } else {
+                    Self::Abbreviated
+                };
+            }
+            Self::EmptyDestination | Self::Exact | Self::Abbreviated => {}
+        }
+    }
+
     fn missing_mapping(
         self,
         root: &Path,
@@ -583,22 +605,17 @@ impl<'a> OriginFetch<'a> {
             else {
                 continue;
             };
-            if let Some(part) = branch_match(source, &expected) {
+            let matched = branch_match(source, &expected);
+            if let Some((part, kind)) = &matched {
                 let expanded = target.replacen('*', part, 1);
-                if matches!(upstream, Upstream::Unmapped) && map_ref(source, &expected).is_some() {
-                    upstream = if expanded.is_empty() {
-                        Upstream::EmptyDestination
-                    } else if expanded == destination {
-                        Upstream::Exact
-                    } else {
-                        Upstream::Abbreviated
-                    };
+                if *kind == MatchKind::Full {
+                    upstream.record(&expanded, &destination);
                 }
                 if target.is_empty() {
                     continue;
                 }
                 if remote_destination(&expanded) != remote_destination(&destination) {
-                    if source.starts_with("refs/") && map_ref(source, &expected).is_none() {
+                    if source.starts_with("refs/") && *kind == MatchKind::Short {
                         sources.insert(FetchSource::Separate(source.to_owned()));
                         continue;
                     }
@@ -610,7 +627,9 @@ impl<'a> OriginFetch<'a> {
             for name in [destination.as_str(), remote_destination(&destination)] {
                 if let Some(part) = map_ref(target, name) {
                     ensure!(
-                        branch_match(source, &expected) == Some(part),
+                        matched
+                            .as_ref()
+                            .is_some_and(|(captured, _)| *captured == part),
                         "remote.origin.fetch maps a different source to {destination}; expected {expected}"
                     );
                     sources.insert(FetchSource::Requested(source.replacen('*', part, 1)));
