@@ -3,16 +3,13 @@ use super::*;
 #[cfg(unix)]
 #[test]
 fn post_checkout_hooks_can_read_and_modify_checked_out_files() {
-    use std::os::unix::fs::PermissionsExt;
     let repo = Repo::new();
     let hook = repo.checkout.join(".git/hooks/post-checkout");
     fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    fs::write(
+    write_script(
         &hook,
         "#!/bin/sh\ncat tracked.txt > hook-saw\nprintf 'hook edit\\n' > tracked.txt\n",
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     repo.run(&["topic", "--no-setup"], 0);
     let target = repo.sandbox.path().join("sample project-topic");
     assert_eq!(fs::read(target.join("hook-saw")).unwrap(), b"committed\n");

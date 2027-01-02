@@ -1,14 +1,12 @@
 use super::Repo;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 impl Repo {
     pub(super) fn hook(&self, body: &str) {
         let dir = self.checkout.join(".git/hooks");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("post-checkout");
-        fs::write(&file, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        super::write_script(&file, &format!("#!/bin/sh\nset -eu\n{body}\n"));
     }
 }
 
@@ -962,9 +960,9 @@ impl Repo {
     pub(super) fn install_interrupt_hook(&self, body: &str) {
         let hook = self.checkout.join(".git/hooks/reference-transaction");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        fs::write(
+        super::write_script(
             &hook,
-            format!(
+            &format!(
                 r#"#!/bin/bash
 if [[ $1 = prepared && -n ${{STOP_CLI:-}} ]]; then
     sleep 10 &
@@ -977,9 +975,7 @@ fi
 exit 0
 "#
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 }
 

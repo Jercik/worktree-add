@@ -244,18 +244,37 @@ mod tests {
     }
 
     #[test]
-    fn rush_install_cannot_be_replaced_by_a_direct_package_manager_command() -> Result<()> {
+    fn rush_install_cannot_fall_back_to_npm_without_a_declared_manager() -> Result<()> {
         let root = tempdir()?;
         fs::write(root.path().join("rush.json"), "{}")?;
-        for manifest in ["{}", r#"{"packageManager":"pnpm@10"}"#] {
-            fs::write(root.path().join("package.json"), manifest)?;
-            let project = Project::load(root.path())?.context("missing manifest")?;
-            let error = project.install_command().unwrap_err().to_string();
-            assert!(
-                error.contains("--no-setup") && error.contains("rush install"),
-                "{error}"
-            );
-        }
+        let error = fixture_project(root.path())?
+            .install_command()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--no-setup") && error.contains("rush install"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rush_install_cannot_be_replaced_by_a_declared_package_manager() -> Result<()> {
+        let root = tempdir()?;
+        fs::write(root.path().join("rush.json"), "{}")?;
+        fs::write(
+            root.path().join("package.json"),
+            r#"{"packageManager":"pnpm@10"}"#,
+        )?;
+        let error = Project::load(root.path())?
+            .context("missing manifest")?
+            .install_command()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("--no-setup") && error.contains("rush install"),
+            "{error}"
+        );
         Ok(())
     }
 

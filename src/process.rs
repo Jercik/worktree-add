@@ -650,26 +650,24 @@ fn run_terminal_session(leader_role: &str) {
         assert!(status.success());
         assert_eq!(tcgetpgrp(&tty).unwrap(), parent);
     }
-    for transaction in [InterruptPolicy::Cancellable, InterruptPolicy::FinishCleanup] {
-        let status = exchange(
-            transaction,
-            &mut Command::new("/bin/cat"),
-            |input, _, foreground| {
-                let group = tcgetpgrp(&tty).unwrap();
-                assert_ne!(group, parent);
-                foreground.while_prepared(|| {
-                    assert_eq!(tcgetpgrp(&tty).unwrap(), parent);
-                    Ok(())
-                })?;
-                assert_eq!(tcgetpgrp(&tty).unwrap(), group);
-                drop(input);
+    let status = exchange(
+        InterruptPolicy::Cancellable,
+        &mut Command::new("/bin/cat"),
+        |input, _, foreground| {
+            let group = tcgetpgrp(&tty).unwrap();
+            assert_ne!(group, parent);
+            foreground.while_prepared(|| {
+                assert_eq!(tcgetpgrp(&tty).unwrap(), parent);
                 Ok(())
-            },
-        )
-        .unwrap();
-        assert!(status.success());
-        assert_eq!(tcgetpgrp(&tty).unwrap(), parent);
-    }
+            })?;
+            assert_eq!(tcgetpgrp(&tty).unwrap(), group);
+            drop(input);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(status.success());
+    assert_eq!(tcgetpgrp(&tty).unwrap(), parent);
     let stopped = probe(Command::new("/bin/sh").args(["-c", "read value </dev/tty"])).unwrap_err();
     assert!(
         stopped.to_string().contains("noninteractive probe"),

@@ -153,10 +153,30 @@ fi
 
 #[cfg(unix)]
 fn executable(repo: &Repo, name: &str, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = repo.sandbox.path().join("bin").join(name);
-    fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(
+        &repo.sandbox.path().join("bin").join(name),
+        &format!("#!/bin/sh\nset -eu\n{body}\n"),
+    );
+}
+
+// A separate process writes the file: processes forked by parallel tests would otherwise inherit
+// the writable descriptor, and running the script could fail with "Text file busy".
+#[cfg(unix)]
+fn write_script(path: &Path, script: &str) {
+    use std::io::Write;
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"cat >"$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 #[test]
