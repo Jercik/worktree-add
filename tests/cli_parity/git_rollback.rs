@@ -1619,20 +1619,27 @@ fn assert_second_destination_rejected(refspec: &str) {
     assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
 }
 
-#[test]
-fn a_tag_named_head_cannot_supply_history_for_an_unborn_branch() {
+fn assert_tag_named_head_rejected(args: &[&str]) {
     let repo = Repo::new();
     repo.git(&["update-ref", "refs/tags/HEAD", "refs/heads/main"]);
     repo.git(&["symbolic-ref", "HEAD", "refs/heads/unborn"]);
-    for args in [&["topic", "--dry-run"], &["topic", "--no-setup"]] {
-        let output = repo.run(args, 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("another reference resolves as HEAD"),
-            "{output:?}"
-        );
-        repo.assert_no_checkout("sample project-topic");
-        assert_eq!(repo.git(&["for-each-ref", "refs/heads/topic"]), "");
-    }
+    let output = repo.run(args, 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("another reference resolves as HEAD"),
+        "{output:?}"
+    );
+    repo.assert_no_checkout("sample project-topic");
+    assert_eq!(repo.git(&["for-each-ref", "refs/heads/topic"]), "");
+}
+
+#[test]
+fn a_tag_named_head_cannot_supply_history_to_an_unborn_branch_preview() {
+    assert_tag_named_head_rejected(&["topic", "--dry-run"]);
+}
+
+#[test]
+fn a_tag_named_head_cannot_supply_history_to_an_unborn_branch_real_run() {
+    assert_tag_named_head_rejected(&["topic", "--no-setup"]);
 }
 
 #[test]
