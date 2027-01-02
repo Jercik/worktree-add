@@ -1482,8 +1482,7 @@ fn assert_short_mapping_refusal(repo: &Repo, mode: &str) {
     assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
 }
 
-#[test]
-fn a_short_fetch_source_cannot_track_a_same_named_tag() {
+fn repo_with_a_short_fetch_source_and_a_same_named_tag() -> Repo {
     let repo = Repo::new();
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
     repo.git(&["commit", "--allow-empty", "-m", "different"]);
@@ -1493,14 +1492,28 @@ fn a_short_fetch_source_cannot_track_a_same_named_tag() {
         "remote.origin.fetch",
         "+topic:refs/remotes/origin/topic",
     ]);
-    for args in [&["topic", "--dry-run"], &["topic", "--no-setup"]] {
-        let result = repo.run(args, 1);
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("Ambiguous short fetch source"),
-            "{result:?}"
-        );
-        assert_eq!(repo.git(&["for-each-ref", "refs/heads/topic"]), "");
-    }
+    repo
+}
+
+fn assert_ambiguous_short_source_refusal(repo: &Repo, args: &[&str]) {
+    let result = repo.run(args, 1);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("Ambiguous short fetch source"),
+        "{result:?}"
+    );
+    assert_eq!(repo.git(&["for-each-ref", "refs/heads/topic"]), "");
+}
+
+#[test]
+fn a_short_fetch_source_preview_refuses_a_same_named_tag() {
+    let repo = repo_with_a_short_fetch_source_and_a_same_named_tag();
+    assert_ambiguous_short_source_refusal(&repo, &["topic", "--dry-run"]);
+}
+
+#[test]
+fn a_short_fetch_source_cannot_track_a_same_named_tag() {
+    let repo = repo_with_a_short_fetch_source_and_a_same_named_tag();
+    assert_ambiguous_short_source_refusal(&repo, &["topic", "--no-setup"]);
     repo.git(&[
         "config",
         "remote.origin.fetch",
