@@ -482,13 +482,16 @@ fn interrupt_snapshots_do_not_hold_the_registry_or_reactivate_finished_handlers(
 fn a_further_signal_exits_even_when_a_cancelled_wait_is_still_registered() {
     const CHILD: &str = "WORKTREE_ADD_TEST_STUCK_WAIT";
     if std::env::var_os(CHILD).is_none() {
-        let status = Command::new(std::env::current_exe().unwrap())
+        let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread::current().name().unwrap()])
             .env(CHILD, "1")
             .output()
-            .unwrap()
-            .status;
-        assert_eq!(status.code(), Some(143));
+            .unwrap();
+        assert_eq!(output.status.code(), Some(143), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("third signal dispatched"),
+            "{output:?}"
+        );
         return;
     }
     let (writer, reader) = mpsc::channel();
@@ -503,6 +506,10 @@ fn a_further_signal_exits_even_when_a_cancelled_wait_is_still_registered() {
     reader.try_recv().unwrap();
     simulate_sigterm();
     reader.try_recv().unwrap();
+    // `println!` is captured by the test harness and would be lost on exit.
+    let mut stdout = io::stdout();
+    io::Write::write_all(&mut stdout, b"third signal dispatched\n").unwrap();
+    io::Write::flush(&mut stdout).unwrap();
     simulate_sigterm();
     panic!("still waiting after force exit");
 }
