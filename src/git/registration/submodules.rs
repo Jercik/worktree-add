@@ -18,7 +18,7 @@ impl Submodules {
     pub(super) fn verify(&self, location: CheckoutLocation<'_>) -> Result<()> {
         for link in &self.0 {
             link.verify(location).with_context(|| {
-                format!("Cannot verify submodule checkout '{}'. Repair the checkout’s gitfile and registration before retrying.", link.file.display())
+                format!("Cannot verify submodule checkout '{}'. Repair the checkout’s gitfile and registration before retrying. To replace the destination, the checkout must be inside it. If it must stay outside, choose a branch name that maps to a different directory.", link.file.display())
             })?;
         }
         Ok(())

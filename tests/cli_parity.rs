@@ -2123,7 +2123,9 @@ fn a_submodule_checkout_moved_out_of_the_destination_blocks_replacement() {
     assert!(
         error.contains("Cannot verify submodule checkout")
             && error.contains("nested")
-            && error.contains("Repair"),
+            && error.contains("Repair")
+            && error.contains("checkout must be inside")
+            && error.contains("choose a branch name that maps to a different directory"),
         "{error}"
     );
     assert_eq!(repo.git(&["-C", "../outside", "status", "--porcelain"]), "");
