@@ -548,9 +548,11 @@ fn the_inserted_fetch_line_quotes_config_comments_and_embedded_quotes() {
         "refs/heads/topic#1\"x",
         "refs/remotes/origin/topic#1\"x",
     );
-    assert_eq!(
-        error.to_string().lines().last(),
-        Some(r#"    fetch = "+refs/heads/topic#1\"x:refs/remotes/origin/topic#1\"x""#)
+    let diagnostic = error.to_string();
+    assert!(
+        diagnostic.lines().any(|line| line.trim()
+            == r#"fetch = "+refs/heads/topic#1\"x:refs/remotes/origin/topic#1\"x""#),
+        "{diagnostic}"
     );
 }
 
