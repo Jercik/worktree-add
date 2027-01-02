@@ -31,11 +31,11 @@ impl HandledSignal {
 }
 
 #[cfg(unix)]
-const INTERRUPT: HandledSignal = HandledSignal::new(signal_hook::consts::SIGINT, "SIGINT");
+const SIGINT: HandledSignal = HandledSignal::new(signal_hook::consts::SIGINT, "SIGINT");
 #[cfg(unix)]
-const TERMINATE: HandledSignal = HandledSignal::new(signal_hook::consts::SIGTERM, "SIGTERM");
+const SIGTERM: HandledSignal = HandledSignal::new(signal_hook::consts::SIGTERM, "SIGTERM");
 #[cfg(unix)]
-const HANDLED_SIGNALS: &[HandledSignal] = &[INTERRUPT, TERMINATE];
+const HANDLED_SIGNALS: &[HandledSignal] = &[SIGINT, SIGTERM];
 
 #[cfg(unix)]
 const NONE: usize = 0;
@@ -79,7 +79,7 @@ pub(super) fn record_child_sigint() {
     if RECORDED
         .compare_exchange(
             NONE,
-            INTERRUPT.flag_value(),
+            SIGINT.flag_value(),
             Ordering::SeqCst,
             Ordering::SeqCst,
         )
@@ -427,7 +427,7 @@ impl InterruptPolicy {
 
 #[cfg(all(unix, test))]
 pub(super) fn simulate_sigterm() {
-    RECORDED.store(TERMINATE.flag_value(), Ordering::SeqCst);
+    RECORDED.store(SIGTERM.flag_value(), Ordering::SeqCst);
     cancel_active_wait();
 }
 
