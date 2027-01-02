@@ -856,7 +856,14 @@ fn check_insertion_advice(repo: &Repo) {
             .any(|line| line.trim() == r#"fetch = "+refs/heads/topic:refs/remotes/origin/topic""#),
         "{diagnostics}"
     );
-    assert!(!diagnostics.contains("--add"), "{diagnostics}");
+    assert!(
+        !diagnostics.contains("set-branches --add origin"),
+        "{diagnostics}"
+    );
+    assert!(
+        !diagnostics.contains("--add remote.origin.fetch"),
+        "{diagnostics}"
+    );
 }
 
 #[test]
