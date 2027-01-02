@@ -208,10 +208,7 @@ impl CheckoutTransaction<'_> {
 
     fn checkout_registration(&self, dest: &Path) -> Result<(Worktrees, Registration)> {
         let worktrees = Worktrees::read(&self.plan.root)?;
-        ensure!(
-            self.directory.present_at(dest)?,
-            "Reserved directory disappeared"
-        );
+        self.directory.verify_present_at(dest)?;
         ensure!(
             worktrees.checked_out(&self.plan.branch) == Some(dest),
             "Expected branch '{}' at '{}'; leaving the checkout untouched",
@@ -245,11 +242,7 @@ impl CheckoutTransaction<'_> {
             let verify = |candidate: &Path| -> Result<()> {
                 let worktrees = self.verify_checkout(candidate)?;
                 worktrees.verify_rollback_registration(candidate, registration)?;
-                ensure!(
-                    self.directory.present_at(candidate)?,
-                    "Reserved directory disappeared"
-                );
-                Ok(())
+                self.directory.verify_present_at(candidate)
             };
             verify(dest)?;
             self.directory.stage_checkout(&self.plan.root, |staged| {

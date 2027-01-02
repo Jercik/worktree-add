@@ -30,10 +30,7 @@ impl<'a> OwnedDirectory<'a> {
         remove: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         with_staging(self.path, |staged| {
-            ensure!(
-                self.present_at(self.path)?,
-                "Reserved directory disappeared"
-            );
+            self.verify_present_at(self.path)?;
             super::protected_git_output(
                 super::command(root)
                     .args(["worktree", "move", "--"])
@@ -44,7 +41,7 @@ impl<'a> OwnedDirectory<'a> {
         })
     }
 
-    pub fn present_at(&self, path: &Path) -> Result<bool> {
+    fn present_at(&self, path: &Path) -> Result<bool> {
         let Some(info) = crate::files::optional_symlink_metadata_with_context(path)? else {
             return Ok(false);
         };
@@ -55,10 +52,16 @@ impl<'a> OwnedDirectory<'a> {
         Ok(true)
     }
 
+    pub fn verify_present_at(&self, path: &Path) -> Result<()> {
+        ensure!(self.present_at(path)?, "Reserved directory disappeared");
+        Ok(())
+    }
+
     pub fn verify_empty(&self) -> Result<()> {
+        self.verify_present_at(self.path)?;
         ensure!(
-            self.present_at(self.path)? && fs::read_dir(self.path)?.next().is_none(),
-            "Reserved directory is missing or no longer empty"
+            fs::read_dir(self.path)?.next().is_none(),
+            "Reserved directory is no longer empty"
         );
         Ok(())
     }
