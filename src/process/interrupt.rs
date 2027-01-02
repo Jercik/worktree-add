@@ -468,13 +468,16 @@ fn interrupt_snapshots_do_not_hold_the_registry_or_reactivate_finished_handlers(
     if !run_in_signal_subprocess() {
         return;
     }
-    let registration = InterruptRegistration::new(|| {
-        assert!(ON_INTERRUPT.try_lock().is_ok());
+    let (sender, receiver) = mpsc::channel();
+    let registration = InterruptRegistration::new(move || {
+        sender.send(ON_INTERRUPT.try_lock().is_ok()).unwrap();
     });
     let stale = on_interrupt().pending[&registration.0].clone();
     simulate_sigterm();
+    assert_eq!(receiver.try_recv(), Ok(true));
     drop(registration);
-    assert!(stale.cancel.lock().unwrap().is_none());
+    stale.dispatch();
+    assert!(receiver.try_recv().is_err());
 }
 
 #[cfg(unix)]
