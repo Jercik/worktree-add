@@ -468,7 +468,8 @@ impl From<FetchError> for anyhow::Error {
 enum Upstream {
     Unmapped,
     EmptyDestination,
-    Ref(String),
+    Exact,
+    Abbreviated,
 }
 
 impl Upstream {
@@ -492,7 +493,7 @@ impl Upstream {
                     warning()
                 )
             }
-            Self::Unmapped | Self::Ref(_) => match push_mirror(root) {
+            Self::Unmapped | Self::Exact | Self::Abbreviated => match push_mirror(root) {
                 Ok(true) => format!(
                     "remote.origin.mirror is enabled, so {} Replace <mapping> with {}. Quote the whole mapping so your shell passes it as one literal argument. Then run `git config --local --add remote.origin.fetch <mapping>`.",
                     warning(),
@@ -578,8 +579,10 @@ impl<'a> OriginFetch<'a> {
                 if matches!(upstream, Upstream::Unmapped) && map_ref(source, &expected).is_some() {
                     upstream = if expanded.is_empty() {
                         Upstream::EmptyDestination
+                    } else if expanded == destination {
+                        Upstream::Exact
                     } else {
-                        Upstream::Ref(expanded.clone())
+                        Upstream::Abbreviated
                     };
                 }
                 if target.is_empty() {
@@ -625,11 +628,11 @@ impl<'a> OriginFetch<'a> {
         let destination = &self.destination;
         let qualify = "Keep any wildcard and use fully qualified names on both sides.";
         match &self.upstream {
-            Upstream::Ref(name) if name == destination => Ok(()),
+            Upstream::Exact => Ok(()),
             Upstream::EmptyDestination => bail!(
                 "remote.origin.fetch has an empty destination for {expected}. Move the tracking mapping before the first matching entry with an empty destination so Git can resolve the upstream. {qualify}"
             ),
-            Upstream::Unmapped | Upstream::Ref(_) => bail!(
+            Upstream::Unmapped | Upstream::Abbreviated => bail!(
                 "Cannot set up tracking for '{}'. Edit the existing remote.origin.fetch mapping. {qualify} For this branch the mapping should expand to {expected}:{destination}. A short source can break git push and a short destination can make git status report a missing upstream.",
                 self.branch
             ),
