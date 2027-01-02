@@ -571,42 +571,58 @@ fn a_symbolic_branch_cannot_fast_forward_the_current_checkout() {
 }
 
 #[test]
-fn detached_worktrees_still_reserve_branches_during_operations() {
+fn a_detached_rebase_merge_reserves_its_branch() {
+    assert_operation_reservation(
+        "rebase-merge/head-name",
+        "refs/heads/topic\n",
+        "reserved by an unfinished rebase",
+        "finish or abort the rebase",
+    );
+}
+
+#[test]
+fn a_detached_rebase_apply_reserves_its_branch() {
+    assert_operation_reservation(
+        "rebase-apply/head-name",
+        "refs/heads/topic\n",
+        "reserved by an unfinished rebase",
+        "finish or abort the rebase",
+    );
+}
+
+#[test]
+fn a_detached_rebase_reserves_the_branches_it_will_update() {
+    assert_operation_reservation(
+        "rebase-merge/update-refs",
+        "refs/heads/topic\n",
+        "reserved by an unfinished rebase",
+        "finish or abort the rebase",
+    );
+}
+
+#[test]
+fn a_detached_bisect_reserves_its_branch() {
+    assert_operation_reservation(
+        "BISECT_START",
+        "topic\n",
+        "reserved by an unfinished bisect",
+        "git bisect reset",
+    );
+}
+
+fn assert_operation_reservation(marker: &str, contents: &str, reason: &str, advice: &str) {
     let repo = Repo::new();
     repo.git(&["worktree", "add", "-b", "topic", "../other"]);
     repo.git(&["-C", "../other", "checkout", "--detach"]);
-    let admin = repo.checkout.join(".git/worktrees/other");
+    let path = repo.checkout.join(".git/worktrees/other").join(marker);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
     let dest = repo.sandbox.path().join("sample project-topic");
     fs::write(&dest, "keep").unwrap();
-    for (marker, contents) in [
-        ("rebase-merge/head-name", "refs/heads/topic\n"),
-        ("rebase-apply/head-name", "refs/heads/topic\n"),
-        ("rebase-merge/update-refs", "refs/heads/topic\n"),
-        ("BISECT_START", "topic\n"),
-    ] {
-        let path = admin.join(marker);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, contents).unwrap();
-        let result = repo.run(&["topic", "--dry-run", "--yes"], 1);
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(if marker == "BISECT_START" {
-                "reserved by an unfinished bisect"
-            } else {
-                "reserved by an unfinished rebase"
-            }),
-            "{marker}: {result:?}"
-        );
-        let advice = if marker == "BISECT_START" {
-            "git bisect reset"
-        } else {
-            "finish or abort the rebase"
-        };
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains(advice),
-            "{marker}: {result:?}"
-        );
-        fs::remove_file(path).unwrap();
-    }
+    let result = repo.run(&["topic", "--dry-run", "--yes"], 1);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains(reason), "{result:?}");
+    assert!(stderr.contains(advice), "{result:?}");
     assert_eq!(fs::read(dest).unwrap(), b"keep");
 }
 
