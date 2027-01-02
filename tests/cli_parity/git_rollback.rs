@@ -1589,26 +1589,34 @@ fn short_exclusions_do_not_match_the_full_branch_name() {
 }
 
 #[test]
-fn an_abbreviated_fetch_source_cannot_add_a_second_destination() {
-    for source in ["topic", "heads/topic"] {
-        let repo = Repo::new();
-        repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
-        repo.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
-        repo.git(&[
-            "config",
-            "--add",
-            "remote.origin.fetch",
-            &format!("{source}:refs/remotes/other/topic"),
-        ]);
-        for args in [&["topic", "--dry-run"], &["topic", "--no-setup"]] {
-            let result = repo.run(args, 1);
-            assert!(
-                String::from_utf8_lossy(&result.stderr).contains("different destination"),
-                "{result:?}"
-            );
-            assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
-        }
-    }
+fn a_bare_branch_fetch_source_cannot_add_a_second_destination() {
+    assert_second_destination_rejected("topic:refs/remotes/other/topic");
+}
+
+#[test]
+fn a_heads_prefixed_fetch_source_cannot_add_a_second_destination() {
+    assert_second_destination_rejected("heads/topic:refs/remotes/other/topic");
+}
+
+fn assert_second_destination_rejected(refspec: &str) {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
+    repo.git(&["config", "--add", "remote.origin.fetch", refspec]);
+
+    let preview = repo.run(&["topic", "--dry-run"], 1);
+    assert!(
+        String::from_utf8_lossy(&preview.stderr).contains("different destination"),
+        "{preview:?}"
+    );
+    assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
+
+    let real = repo.run(&["topic", "--no-setup"], 1);
+    assert!(
+        String::from_utf8_lossy(&real.stderr).contains("different destination"),
+        "{real:?}"
+    );
+    assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
 }
 
 #[test]
