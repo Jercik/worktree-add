@@ -61,6 +61,15 @@ fi
         ));
     }
 
+    fn supports_no_lazy_fetch(&self) -> bool {
+        self.command("git")
+            .args(["--no-lazy-fetch", "--version"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
     fn command(&self, name: &str) -> Command {
         let bin = self.sandbox.path().join("bin");
         let system_path = env::var_os("PATH").unwrap();
@@ -2064,15 +2073,8 @@ fn preview_keeps_missing_promisor_objects_out_of_a_partial_clone() {
     verify_missing();
     let result = repo.run(&["topic", "--dry-run"], 1);
     let diagnostic = String::from_utf8_lossy(&result.stderr);
-    let supports_no_lazy_fetch = repo
-        .command("git")
-        .args(["--no-lazy-fetch", "--version"])
-        .output()
-        .unwrap()
-        .status
-        .success();
     let observed = (
-        supports_no_lazy_fetch,
+        repo.supports_no_lazy_fetch(),
         diagnostic.contains("Cannot compare 'main' with origin/main without fetching"),
         diagnostic.contains("Cannot preview a partial clone"),
     );
@@ -2297,10 +2299,14 @@ fn assert_skip_worktree_ignore_blob_not_downloaded(env: &[(&str, &str)]) {
         .unwrap();
     expect_status(&output, 1);
     let error = String::from_utf8_lossy(&output.stderr);
+    let observed = (
+        repo.supports_no_lazy_fetch(),
+        error.contains("Cannot preview local files without the indexed .gitignore"),
+        error.contains("Cannot preview a partial clone"),
+    );
     assert!(
-        error.contains("Cannot preview a partial clone")
-            || error.contains("Cannot preview local files without the indexed .gitignore"),
-        "{error}"
+        matches!(observed, (true, true, false) | (false, false, true)),
+        "(Git supports --no-lazy-fetch, missing-ignore refusal, older-Git refusal) = {observed:?}\n{error}"
     );
     assert_eq!(inventory(), before);
 }
