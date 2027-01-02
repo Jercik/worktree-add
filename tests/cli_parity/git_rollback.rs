@@ -978,8 +978,45 @@ fn a_rebase_reserves_only_the_full_branch_name() {
     repo.run(&["refs/heads/refs/heads/topic", "--dry-run"], 0);
 }
 
+pub(super) enum RefHookPhase {
+    Create,
+    Rollback,
+    UpdateRef,
+}
+
+pub(super) enum RefHookSignal {
+    Terminate,
+    Interrupt,
+    InterruptAndEscalate,
+}
+
 impl Repo {
-    pub(super) fn install_interrupt_hook(&self, body: &str) {
+    pub(super) fn run_interrupted_ref_hook(
+        &self,
+        phase: RefHookPhase,
+        signal: RefHookSignal,
+        args: &[&str],
+    ) -> std::process::Output {
+        let (body, marker, expected) = match signal {
+            RefHookSignal::Terminate => (
+                r#"trap ': > "$HOME/stopped"; exit 1' TERM
+    kill -TERM "$STOP_CLI""#,
+                "stopped",
+                143,
+            ),
+            RefHookSignal::Interrupt => (
+                r#"trap ': > "$HOME/stopped"; exit 1' TERM
+    kill -INT "$STOP_CLI""#,
+                "stopped",
+                130,
+            ),
+            RefHookSignal::InterruptAndEscalate => (
+                r#"trap ': > "$HOME/escalating"; kill -INT "$STOP_CLI"; sleep 10; : > "$HOME/timed-out"; exit 1' TERM
+    kill -INT "$STOP_CLI""#,
+                "escalating",
+                130,
+            ),
+        };
         let hook = self.checkout.join(".git/hooks/reference-transaction");
         fs::create_dir_all(hook.parent().unwrap()).unwrap();
         super::write_script(
@@ -998,54 +1035,57 @@ exit 0
 "#
             ),
         );
-    }
-}
-
-fn interrupted_ref_hook(phase: &str, body: &str, expected: i32) -> (Repo, std::process::Output) {
-    let repo = Repo::new();
-    repo.install_interrupt_hook(body);
-    if phase == "rollback" {
-        repo.npm(r#"kill -INT "$PPID""#);
-        repo.intercept_rollback("export STOP_CLI=$PPID", "");
-    } else {
-        assert_eq!(phase, "create");
-        repo.intercept_git(
-            r#"if [ "$1" = branch ] && [ "${2:-}" = --no-track ]; then
+        match phase {
+            RefHookPhase::Create => {
+                self.intercept_git(
+                    r#"if [ "$1" = branch ] && [ "${2:-}" = --no-track ]; then
     export STOP_CLI=$PPID
 fi"#,
+                );
+            }
+            RefHookPhase::Rollback => {
+                self.npm(r#"kill -INT "$PPID""#);
+                self.intercept_rollback("export STOP_CLI=$PPID", "");
+            }
+            RefHookPhase::UpdateRef => {
+                self.intercept_git(
+                    r#"if [ "$1" = update-ref ]; then
+    export STOP_CLI=$PPID
+fi"#,
+                );
+            }
+        }
+        let output = self.run(args, expected);
+        assert!(
+            !self.sandbox.path().join("timed-out").exists(),
+            "{output:?}"
         );
+        assert!(self.sandbox.path().join(marker).exists(), "{output:?}");
+        self.assert_no_checkout("sample project-topic");
+        output
     }
-    let output = repo.run(&["topic", "--no-copy"], expected);
-    assert!(
-        !repo.sandbox.path().join("timed-out").exists(),
-        "{output:?}"
-    );
-    repo.assert_no_checkout("sample project-topic");
-    (repo, output)
 }
 
 #[test]
 fn termination_stops_a_hook_during_branch_creation() {
-    let (repo, output) = interrupted_ref_hook(
-        "create",
-        r#"trap ': > "$HOME/stopped"; exit 1' TERM
-    kill -TERM "$STOP_CLI""#,
-        143,
+    let repo = Repo::new();
+    repo.run_interrupted_ref_hook(
+        RefHookPhase::Create,
+        RefHookSignal::Terminate,
+        &["topic", "--no-copy"],
     );
-    assert!(repo.sandbox.path().join("stopped").exists(), "{output:?}");
     assert!(!repo.checkout.join(".git/refs/heads/topic.lock").exists());
     assert_eq!(repo.git(&["branch", "--list", "topic"]), "");
 }
 
 #[test]
 fn a_second_signal_can_stop_a_rollback_hook() {
-    let (repo, output) = interrupted_ref_hook(
-        "rollback",
-        r#"trap ': > "$HOME/stopped"; exit 1' TERM
-    kill -TERM "$STOP_CLI""#,
-        143,
+    let repo = Repo::new();
+    let output = repo.run_interrupted_ref_hook(
+        RefHookPhase::Rollback,
+        RefHookSignal::Terminate,
+        &["topic", "--no-copy"],
     );
-    assert!(repo.sandbox.path().join("stopped").exists(), "{output:?}");
     assert!(!repo.checkout.join(".git/refs/heads/topic.lock").exists());
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("Failed to clean up branch"),
@@ -1059,15 +1099,11 @@ fn a_second_signal_can_stop_a_rollback_hook() {
 
 #[test]
 fn a_second_interrupt_stops_a_hook_that_ignored_termination() {
-    let (repo, output) = interrupted_ref_hook(
-        "create",
-        r#"trap ': > "$HOME/escalating"; kill -INT "$STOP_CLI"; sleep 10; : > "$HOME/timed-out"; exit 1' TERM
-    kill -INT "$STOP_CLI""#,
-        130,
-    );
-    assert!(
-        repo.sandbox.path().join("escalating").exists(),
-        "{output:?}"
+    let repo = Repo::new();
+    repo.run_interrupted_ref_hook(
+        RefHookPhase::Create,
+        RefHookSignal::InterruptAndEscalate,
+        &["topic", "--no-copy"],
     );
 }
 
