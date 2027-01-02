@@ -1367,12 +1367,19 @@ fn a_doubled_ref_prefix_does_not_make_the_requested_branch_exist() {
     repo.git(&["branch", "--no-track", "--", "refs/heads/ghost", "HEAD"]);
     let tip = repo.git(&["rev-parse", "HEAD"]);
     repo.run(&["ghost", "--no-copy", "--no-setup"], 0);
-    for reference in ["refs/heads/ghost", "refs/heads/refs/heads/ghost"] {
-        assert_eq!(
-            repo.git(&["show-ref", "--verify", "--hash", reference]),
-            tip
-        );
-    }
+    assert_eq!(
+        repo.git(&["show-ref", "--verify", "--hash", "refs/heads/ghost"]),
+        tip
+    );
+    assert_eq!(
+        repo.git(&[
+            "show-ref",
+            "--verify",
+            "--hash",
+            "refs/heads/refs/heads/ghost"
+        ]),
+        tip
+    );
 }
 
 #[test]
