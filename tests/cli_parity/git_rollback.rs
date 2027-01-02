@@ -1205,9 +1205,11 @@ fn dry_run_rejects_a_dangling_symbolic_child_before_offering_replacement() {
     let dest = repo.sandbox.path().join("sample project-topic");
     fs::write(&dest, "valuable").unwrap();
     let output = repo.run(&["topic", "--offline", "--dry-run", "--yes"], 1);
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("conflicts"), "{diagnostics}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("conflicts"),
-        "{output:?}"
+        !diagnostics.to_lowercase().contains("would move"),
+        "{diagnostics}"
     );
     assert_eq!(fs::read(dest).unwrap(), b"valuable");
 }
