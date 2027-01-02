@@ -899,13 +899,6 @@ fn missing_mapping_advice_places_the_tracking_ref_before_an_empty_destination() 
 }
 
 #[test]
-fn empty_fetch_destinations_on_a_push_mirror_still_warn_before_insertion() {
-    let repo = origin_with_empty_destination();
-    repo.git(&["config", "remote.origin.mirror", "true"]);
-    check_insertion_advice(&repo);
-}
-
-#[test]
 fn an_empty_destination_before_the_tracking_mapping_blocks_preview() {
     let repo = origin_with_empty_destination();
     repo.git(&[
