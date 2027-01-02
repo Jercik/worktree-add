@@ -1383,28 +1383,36 @@ fn a_doubled_ref_prefix_does_not_make_the_requested_branch_exist() {
 }
 
 #[test]
-fn a_rebase_reserves_unicode_case_and_normalization_aliases() {
+fn a_rebase_reserves_a_unicode_case_alias() {
+    assert_rebase_reserves_alias("Équipe", "équipe");
+}
+
+#[test]
+fn a_rebase_reserves_a_decomposed_unicode_alias() {
+    assert_rebase_reserves_alias("Équipe", "e\u{301}quipe");
+}
+
+#[test]
+fn a_rebase_reserves_a_sharp_s_case_alias() {
+    assert_rebase_reserves_alias("straße", "STRAẞE");
+}
+
+fn assert_rebase_reserves_alias(reserved: &str, alias: &str) {
     let repo = Repo::new();
     repo.git(&["config", "core.ignoreCase", "true"]);
     repo.git(&["worktree", "add", "--detach", "../other"]);
     let operation = repo.checkout.join(".git/worktrees/other/rebase-merge");
     fs::create_dir(&operation).unwrap();
-    for (reserved, alias) in [
-        ("Équipe", "équipe"),
-        ("Équipe", "e\u{301}quipe"),
-        ("straße", "STRAẞE"),
-    ] {
-        fs::write(
-            operation.join("head-name"),
-            format!("refs/heads/{reserved}\n"),
-        )
-        .unwrap();
-        let output = repo.run(&[alias, "--dry-run", "--yes"], 1);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("reserved by an unfinished rebase"),
-            "{output:?}"
-        );
-    }
+    fs::write(
+        operation.join("head-name"),
+        format!("refs/heads/{reserved}\n"),
+    )
+    .unwrap();
+    let output = repo.run(&[alias, "--dry-run", "--yes"], 1);
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("reserved by an unfinished rebase"),
+        "{output:?}"
+    );
 }
 
 #[test]
