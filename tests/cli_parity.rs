@@ -352,13 +352,18 @@ fn preview_includes_the_plan_after_conditional_replacement() {
         stderr.contains("Re-run without --dry-run and with --yes"),
         "{stderr}"
     );
-    assert!(stderr.contains("With approval, would move"), "{stderr}");
+    let (_, after_move) = stderr
+        .split_once("With approval, would move")
+        .expect(&stderr);
     assert_eq!(
         stderr.matches("Back up staged changes").count(),
         1,
         "{stderr}"
     );
-    assert!(stderr.contains("Checkout:"), "{stderr}");
+    assert!(
+        after_move.contains("Checkout: new branch topic from HEAD."),
+        "{stderr}"
+    );
     assert!(stderr.contains("Would skip project setup"), "{stderr}");
     assert!(output.stdout.is_empty());
     assert_eq!(fs::read(target.join("keep")).unwrap(), b"local");
