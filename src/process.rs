@@ -544,7 +544,7 @@ fn run_terminal_session(leader_role: &str) {
         command.args(["--exact", thread::current().name().unwrap()]);
         command
     };
-    let wait = |mut job: std::process::Child, should_stop: bool| {
+    let wait = |mut job: std::process::Child, expected_stop: Option<i32>| {
         let pid = Pid::from_child(&job);
         let (send, receive) = mpsc::channel();
         let monitor = thread::spawn(move || {
@@ -554,16 +554,15 @@ fn run_terminal_session(leader_role: &str) {
                 .unwrap();
         });
         let stopped = receive.recv_timeout(std::time::Duration::from_secs(10));
-        if !matches!(stopped, Ok(Ok(actual)) if actual == should_stop.then_some(Signal::SIGTSTP as i32))
-        {
+        if !matches!(stopped, Ok(Ok(actual)) if actual == expected_stop) {
             job.kill().unwrap();
             panic!(
-                "expected stopped={should_stop}: {stopped:?}, {:?}",
+                "expected stop signal {expected_stop:?}: {stopped:?}, {:?}",
                 job.wait()
             );
         }
         monitor.join().unwrap();
-        if should_stop {
+        if expected_stop.is_some() {
             kill(
                 nix::unistd::Pid::from_raw(pid.as_raw_nonzero().get()),
                 Signal::SIGCONT,
@@ -579,7 +578,7 @@ fn run_terminal_session(leader_role: &str) {
             .env(ROLE, leader_role)
             .spawn()
             .unwrap();
-        wait(job, false);
+        wait(job, None);
         return;
     };
     let role = std::env::var(ROLE).unwrap();
@@ -607,7 +606,7 @@ fn run_terminal_session(leader_role: &str) {
                 .process_group(0)
                 .spawn()
                 .unwrap(),
-            false,
+            None,
         );
         let mut job = launch()
             .env(ROLE, "job")
@@ -624,7 +623,7 @@ fn run_terminal_session(leader_role: &str) {
         let group = nix::unistd::Pid::from_raw(Pid::from_child(&job).as_raw_nonzero().get());
         nix::unistd::tcsetpgrp(&tty, group).unwrap();
         job.stdin.take().unwrap().write_all(b"x").unwrap();
-        wait(job, true);
+        wait(job, Some(Signal::SIGTSTP as i32));
         return;
     }
     let parent = getpgrp();
