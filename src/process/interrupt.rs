@@ -51,7 +51,7 @@ pub fn install_handler() -> anyhow::Result<()> {
         flag::register_usize(signal.number, &RECORDED, signal.flag_value())?;
     }
     let mut signals = Signals::new(HANDLED_SIGNALS.iter().map(|signal| signal.number))?;
-    std::thread::Builder::new().spawn(move || {
+    thread::Builder::new().spawn(move || {
         for _ in signals.forever() {
             cancel_active_wait();
         }
