@@ -547,7 +547,12 @@ fn assert_namespace_conflict(existing: &str, requested: &str, destination: &str)
     let dest = repo.sandbox.path().join(destination);
     fs::write(&dest, "keep").unwrap();
     let result = repo.run(&[requested, "--dry-run", "--yes"], 1);
-    assert!(String::from_utf8_lossy(&result.stderr).contains("conflicts with existing local ref"));
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        diagnostics.contains("conflicts with existing local ref"),
+        "{diagnostics}"
+    );
+    assert!(!diagnostics.contains("Would move"), "{diagnostics}");
     assert_eq!(fs::read(dest).unwrap(), b"keep");
 }
 
