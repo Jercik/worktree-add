@@ -1441,34 +1441,45 @@ fi"#,
 }
 
 #[test]
-fn short_mappings_fetch_for_local_branches_but_cannot_create_broken_tracking() {
-    for spec in [
-        "+topic:refs/remotes/origin/topic",
-        "+heads/topic:refs/remotes/origin/topic",
-        "+refs/heads/*:remotes/origin/*",
-    ] {
-        let repo = Repo::new();
-        repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
-        repo.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
-        repo.git(&["config", "remote.origin.fetch", spec]);
-        for args in [&["topic", "--dry-run"], &["topic", "--no-setup"]] {
-            let result = repo.run(args, 1);
-            let diagnostics = String::from_utf8_lossy(&result.stderr);
-            assert!(diagnostics.contains("fully qualified"), "{diagnostics}");
-            assert!(diagnostics.contains("Keep any wildcard"), "{diagnostics}");
-            assert!(
-                diagnostics.contains("expand to refs/heads/topic:refs/remotes/origin/topic"),
-                "{diagnostics}"
-            );
-            assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
-        }
-        repo.git(&["branch", "topic"]);
-        repo.run(&["topic", "--no-setup", "--no-copy"], 0);
-        assert_eq!(
-            repo.git(&["rev-parse", "refs/remotes/origin/topic"]),
-            repo.git(&["rev-parse", "HEAD"])
-        );
-    }
+fn a_short_topic_source_fetches_for_a_local_branch_but_cannot_create_tracking() {
+    check_short_mapping("+topic:refs/remotes/origin/topic");
+}
+
+#[test]
+fn a_short_heads_source_fetches_for_a_local_branch_but_cannot_create_tracking() {
+    check_short_mapping("+heads/topic:refs/remotes/origin/topic");
+}
+
+#[test]
+fn a_short_wildcard_destination_fetches_for_a_local_branch_but_cannot_create_tracking() {
+    check_short_mapping("+refs/heads/*:remotes/origin/*");
+}
+
+fn check_short_mapping(spec: &str) {
+    let repo = Repo::new();
+    repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
+    repo.git(&["config", "remote.origin.fetch", spec]);
+    assert_short_mapping_refusal(&repo, "--dry-run");
+    assert_short_mapping_refusal(&repo, "--no-setup");
+    repo.git(&["branch", "topic"]);
+    repo.run(&["topic", "--no-setup", "--no-copy"], 0);
+    assert_eq!(
+        repo.git(&["rev-parse", "refs/remotes/origin/topic"]),
+        repo.git(&["rev-parse", "HEAD"])
+    );
+}
+
+fn assert_short_mapping_refusal(repo: &Repo, mode: &str) {
+    let result = repo.run(&["topic", mode], 1);
+    let diagnostics = String::from_utf8_lossy(&result.stderr);
+    assert!(diagnostics.contains("fully qualified"), "{diagnostics}");
+    assert!(diagnostics.contains("Keep any wildcard"), "{diagnostics}");
+    assert!(
+        diagnostics.contains("expand to refs/heads/topic:refs/remotes/origin/topic"),
+        "{diagnostics}"
+    );
+    assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), "");
 }
 
 #[test]
