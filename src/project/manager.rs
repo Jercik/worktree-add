@@ -430,38 +430,52 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn unsupported_variants_do_not_fall_back_to_the_base_manager_or_a_lockfile() -> Result<()> {
+    fn manager_error_beside_an_npm_lockfile(manifest: &str) -> Result<String> {
         let root = tempdir()?;
         fs::write(root.path().join("package-lock.json"), "")?;
-        for (manifest, reason) in [
-            (
-                r#"{"packageManager":"yarn@berry"}"#,
-                "Unsupported package manager: yarn@berry",
-            ),
-            (
-                r#"{"packageManager":"pnpm@6"}"#,
-                "Unsupported package manager: pnpm@6",
-            ),
-            (
-                r#"{"packageManager":"^pnpm@6"}"#,
-                "Unsupported package manager: pnpm@6",
-            ),
-            (
-                r#"{"devEngines":{"packageManager":{"name":"yarn","version":"berry"}}}"#,
-                "Unsupported package manager: yarn@berry",
-            ),
-        ] {
-            fs::write(root.path().join("package.json"), manifest)?;
-            assert_eq!(
-                Project::load(root.path())?
-                    .expect("fixture manifest")
-                    .manager()
-                    .unwrap_err()
-                    .to_string(),
-                reason
-            );
-        }
+        fs::write(root.path().join("package.json"), manifest)?;
+        Ok(Project::load(root.path())?
+            .expect("fixture manifest")
+            .manager()
+            .unwrap_err()
+            .to_string())
+    }
+
+    #[test]
+    fn unsupported_yarn_berry_does_not_fall_back() -> Result<()> {
+        assert_eq!(
+            manager_error_beside_an_npm_lockfile(r#"{"packageManager":"yarn@berry"}"#)?,
+            "Unsupported package manager: yarn@berry"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_pnpm_6_does_not_fall_back() -> Result<()> {
+        assert_eq!(
+            manager_error_beside_an_npm_lockfile(r#"{"packageManager":"pnpm@6"}"#)?,
+            "Unsupported package manager: pnpm@6"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_caret_pnpm_6_does_not_fall_back() -> Result<()> {
+        assert_eq!(
+            manager_error_beside_an_npm_lockfile(r#"{"packageManager":"^pnpm@6"}"#)?,
+            "Unsupported package manager: pnpm@6"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_dev_engines_yarn_berry_does_not_fall_back() -> Result<()> {
+        assert_eq!(
+            manager_error_beside_an_npm_lockfile(
+                r#"{"devEngines":{"packageManager":{"name":"yarn","version":"berry"}}}"#
+            )?,
+            "Unsupported package manager: yarn@berry"
+        );
         Ok(())
     }
 

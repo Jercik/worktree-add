@@ -520,7 +520,18 @@ read -t 10 -r _"#,
 
 #[cfg(target_os = "linux")]
 #[test]
-fn terminal_jobs_restore_the_foreground_after_exit_and_suspension() {
+fn an_orphaned_session_restores_the_foreground_after_exit_and_suspension() {
+    run_terminal_session("orphan");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn shell_jobs_restore_the_foreground_after_exit_and_suspension() {
+    run_terminal_session("shell");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_terminal_session(leader_role: &str) {
     use nix::unistd::{getpgrp, setsid, tcgetpgrp, ttyname};
     const TTY: &str = "WORKTREE_ADD_TEST_TTY";
     const ROLE: &str = "WORKTREE_ADD_TEST_TTY_ROLE";
@@ -562,15 +573,13 @@ fn terminal_jobs_restore_the_foreground_after_exit_and_suspension() {
         assert!(job.wait().unwrap().success());
     };
     let Some(path) = std::env::var_os(TTY) else {
-        for role in ["orphan", "shell"] {
-            let pty = nix::pty::openpty(None, None).unwrap();
-            let job = launch()
-                .env(TTY, ttyname(&pty.slave).unwrap())
-                .env(ROLE, role)
-                .spawn()
-                .unwrap();
-            wait(job, false);
-        }
+        let pty = nix::pty::openpty(None, None).unwrap();
+        let job = launch()
+            .env(TTY, ttyname(&pty.slave).unwrap())
+            .env(ROLE, leader_role)
+            .spawn()
+            .unwrap();
+        wait(job, false);
         return;
     };
     let role = std::env::var(ROLE).unwrap();
