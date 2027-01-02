@@ -937,6 +937,7 @@ fn an_empty_destination_before_the_tracking_mapping_blocks_preview() {
 fn competing_tracking_destinations_stop_before_fetch() {
     let repo = Repo::new();
     repo.git(&["push", "origin", "HEAD:refs/heads/topic"]);
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/topic"]);
     repo.git(&[
         "config",
         "remote.origin.fetch",
@@ -948,11 +949,18 @@ fn competing_tracking_destinations_stop_before_fetch() {
         "remote.origin.fetch",
         "+refs/heads/*:refs/remotes/origin/*",
     ]);
-    let result = repo.run(&["topic", "--dry-run"], 1);
-    assert!(
-        String::from_utf8_lossy(&result.stderr).contains("different destination"),
-        "{result:?}"
-    );
+    let refs = repo.git(&["for-each-ref", "refs/remotes"]);
+    for args in [
+        &["topic", "--dry-run"][..],
+        &["topic", "--no-setup", "--no-copy"],
+    ] {
+        let result = repo.run(args, 1);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("different destination"),
+            "{result:?}"
+        );
+        assert_eq!(repo.git(&["for-each-ref", "refs/remotes"]), refs);
+    }
 }
 
 #[test]
