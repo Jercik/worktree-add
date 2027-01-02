@@ -752,9 +752,11 @@ fn a_tracking_lock_blocks_the_replacement_preview() {
         &["topic", "--yes", "--no-copy", "--no-setup", "--dry-run"],
         1,
     );
+    let diagnostics = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostics.contains("Cannot lock"), "{diagnostics}");
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("Cannot lock"),
-        "{output:?}"
+        !diagnostics.to_lowercase().contains("would move"),
+        "{diagnostics}"
     );
     assert_eq!(fs::read(dest.join("keep")).unwrap(), b"private");
     assert_eq!(
