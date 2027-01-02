@@ -473,9 +473,13 @@ enum Upstream {
 }
 
 impl Upstream {
-    fn missing_mapping(self, root: &Path, branch: &str) -> anyhow::Error {
-        let expected = local_ref(branch);
-        let destination = origin_ref(branch);
+    fn missing_mapping(
+        self,
+        root: &Path,
+        branch: &str,
+        expected: &str,
+        destination: &str,
+    ) -> anyhow::Error {
         let problem = format!(
             "remote.origin.fetch does not map {expected} to {destination}; cannot fetch and compare origin/{branch}"
         );
@@ -516,7 +520,12 @@ fn push_mirror(root: &Path) -> Result<bool> {
 
 #[test]
 fn the_inserted_fetch_line_quotes_config_comments_and_embedded_quotes() {
-    let error = Upstream::EmptyDestination.missing_mapping(Path::new("."), "topic#1\"x");
+    let error = Upstream::EmptyDestination.missing_mapping(
+        Path::new("."),
+        "topic#1\"x",
+        "refs/heads/topic#1\"x",
+        "refs/remotes/origin/topic#1\"x",
+    );
     assert_eq!(
         error.to_string().lines().last(),
         Some(r#"    fetch = "+refs/heads/topic#1\"x:refs/remotes/origin/topic#1\"x""#)
@@ -612,7 +621,7 @@ impl<'a> OriginFetch<'a> {
             .iter()
             .any(|source| matches!(source, FetchSource::Requested(_)))
         {
-            return Err(upstream.missing_mapping(root, branch));
+            return Err(upstream.missing_mapping(root, branch, &expected, &destination));
         }
         Ok(Self {
             root,
