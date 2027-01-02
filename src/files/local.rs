@@ -192,7 +192,7 @@ pub(crate) fn copy_untracked_files(source: &Path, destination: &Path, log: &Logg
             if let Some(directory) = nested_root(source, entry, &mut nested)? {
                 if warned.insert(directory.to_vec()) {
                     log.warn(format!(
-                        "Skipping {} (nested Git repository).",
+                        "Skipping {} (contains a .git entry).",
                         display_path(directory)
                     ));
                 }

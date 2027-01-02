@@ -315,7 +315,7 @@ fn copies_symlinks_verbatim_and_skips_an_ignored_nested_repository() {
     assert!(!target.join("vendor/nested").exists());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("Skipping vendor/nested (nested Git repository).")
+            .contains("Skipping vendor/nested (contains a .git entry).")
     );
 }
 
